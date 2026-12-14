@@ -176,3 +176,7 @@ adapter.py       QuotaLLM: OpenAI-compatible client (chat + streaming) wrapped i
 app.py           FastAPI app: auth, /api/chat, /api/usage, chat UI
 tests/           pytest suite + mock OpenAI-compatible server
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
