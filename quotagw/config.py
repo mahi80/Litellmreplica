@@ -42,6 +42,7 @@ class Settings:
     cache: dict = field(default_factory=dict)
     sso: dict = field(default_factory=dict)
     public_url: str | None = None
+    callbacks: list = field(default_factory=list)
 
 
 def load_settings(path: str | None = None) -> Settings:
@@ -73,6 +74,7 @@ def load_settings(path: str | None = None) -> Settings:
         cache=raw.get("cache") or {},
         sso=raw.get("sso") or {},
         public_url=os.getenv("PUBLIC_URL") or gs.get("public_url"),
+        callbacks=raw.get("callbacks") or [],
     )
     # ---- env-only fallbacks (v0.1 compatible) ----
     if not s.plans:

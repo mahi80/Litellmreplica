@@ -45,12 +45,15 @@ def hash_key(key: str) -> str:
 
 
 class LoginLimiter:
-    """5 failed logins per (ip, username) per 15 min."""
+    """5 failed logins per (ip, username) per 15 min. In memory, or in Redis (shared by all instances)."""
 
-    def __init__(self, max_fails=5, window=900):
-        self.max_fails, self.window = max_fails, window
+    def __init__(self, max_fails=5, window=900, redis=None):
+        self.max_fails, self.window, self.r = max_fails, window, redis
         self.fails: dict[tuple, list[float]] = {}
         self.lock = threading.Lock()
+
+    def _key(self, ip, user):
+        return "qgw:login:" + hashlib.sha256(f"{ip}|{user}".encode()).hexdigest()[:32]
 
     def _recent(self, k):
         now = time.time()
@@ -58,13 +61,31 @@ class LoginLimiter:
         return self.fails[k]
 
     def blocked(self, ip, user) -> bool:
+        if self.r is not None:
+            try:
+                return int(self.r.get(self._key(ip, user)) or 0) >= self.max_fails
+            except Exception:
+                pass  # Redis down: fall back to in-memory
         with self.lock:
             return len(self._recent((ip, user))) >= self.max_fails
 
     def fail(self, ip, user):
+        if self.r is not None:
+            try:
+                k = self._key(ip, user)
+                if self.r.incr(k) == 1:
+                    self.r.expire(k, self.window)
+                return
+            except Exception:
+                pass
         with self.lock:
             self._recent((ip, user)).append(time.time())
 
     def ok(self, ip, user):
+        if self.r is not None:
+            try:
+                self.r.delete(self._key(ip, user))
+            except Exception:
+                pass
         with self.lock:
             self.fails.pop((ip, user), None)

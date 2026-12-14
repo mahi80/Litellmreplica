@@ -8,6 +8,7 @@ config.yaml:
     # aws_access_key_id / aws_secret_access_key / aws_session_token: optional, else the default AWS credential chain
 """
 import asyncio
+import json
 import threading
 
 import httpx
@@ -153,3 +154,28 @@ async def stream_bedrock(client: httpx.AsyncClient, d: Deployment, messages, max
         elif "metadata" in ev:
             u = ev["metadata"].get("usage") or {}
             yield "usage", {"prompt_tokens": u.get("inputTokens", 0), "completion_tokens": u.get("outputTokens", 0)}
+
+
+async def embed_bedrock(client: httpx.AsyncClient, d: Deployment, inputs: list[str], params: dict):
+    """Titan Text Embeddings (one text per call) or Cohere Embed (batched) via invoke_model."""
+    def run():
+        bc = get_client(d)
+        try:
+            if "cohere" in d.model:
+                body = {"texts": inputs, "input_type": d.extra.get("input_type", "search_document")}
+                out = json.loads(bc.invoke_model(modelId=d.model, body=json.dumps(body))["body"].read())
+                return out["embeddings"], None
+            vecs, tokens = [], 0
+            for t in inputs:
+                body = {"inputText": t}
+                if params.get("dimensions"):
+                    body["dimensions"] = params["dimensions"]
+                out = json.loads(bc.invoke_model(modelId=d.model, body=json.dumps(body))["body"].read())
+                vecs.append(out["embedding"])
+                tokens += int(out.get("inputTextTokenCount") or 0)
+            return vecs, tokens or None
+        except Exception as e:  # noqa: BLE001
+            if isinstance(e, ProviderError):
+                raise
+            raise _error(e)
+    return await asyncio.get_running_loop().run_in_executor(None, run)

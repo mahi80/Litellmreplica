@@ -67,11 +67,14 @@ async function refresh(){const r=await fetch('/api/usage');if(r.status===401)ret
  const dl=u.limit?`${fmt(u.used)} / ${fmt(u.limit)} today`:`${fmt(u.used)} today (no daily cap)`;
  const ml=u.limit_month?` · ${fmt(u.used_month)} / ${fmt(u.limit_month)} this month`:'';
  const tl=u.team?` · team ${u.team.name}: ${fmt(u.team.used)}${u.team.limit?' / '+fmt(u.team.limit):''} today`:'';
- $('ut').textContent=`${dl}${ml}${tl} · plan ${u.plan} · $${u.cost_month_usd.toFixed(4)} this month`;
+ const usd=u.limit_usd?` · $${u.cost_today_usd.toFixed(4)} / $${u.limit_usd} today`:'';
+ const usdm=u.limit_month_usd?` · $${u.cost_month_usd.toFixed(4)} / $${u.limit_month_usd} this month`:` · $${u.cost_month_usd.toFixed(4)} this month`;
+ $('ut').textContent=`${dl}${ml}${tl}${usd}${usdm} · plan ${u.plan}`;
  const p=u.limit?Math.min(100,100*(u.used+u.reserved)/u.limit):(u.limit_month?Math.min(100,100*(u.used_month+u.reserved)/u.limit_month):0);
  $('fill').style.width=p+'%';$('fill').style.background=p>90?'#d33':p>70?'#e90':'#2a7';
- const lbl={daily:'Daily',monthly:'Monthly',team_daily:'Team daily',team_monthly:'Team monthly'}[u.blocked_by]||'Token';
- if(u.remaining!==null&&u.remaining<32)lock(true,`${lbl} token limit reached. Chat unlocks ${new Date(u.resets_at).toLocaleString()}.`);
+ const b=u.blocked_by||'',lbl=(b.startsWith('team_')?'Team ':'')+(b.includes('monthly')?'monthly ':'daily ')+(b.endsWith('usd')?'$':'token');
+ if((u.remaining!==null&&u.remaining<32)||(u.remaining_usd!==null&&u.remaining_usd<=0))
+  lock(true,`${lbl.charAt(0).toUpperCase()+lbl.slice(1)} limit reached. Chat unlocks ${new Date(u.resets_at).toLocaleString()}.`);
  else if(!busy)lock(false);}
 function add(cls,t){const d=document.createElement('div');d.className=cls;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9;return d;}
 async function loadConvs(sel){const cs=await (await fetch('/api/conversations')).json();
@@ -119,8 +122,10 @@ def account(user: dict, usage: dict, keys: list[dict], new_key: str | None, base
                  f"{tm['used_month']:,} / {lim(tm['limit_month'])}<br>") if tm else ""
     return page("Account", f"""
 <h2>Account</h2>
-<div class="card">{team_line}Plan <b>{e(usage['plan'])}</b> · today {usage['used']:,} / {lim(usage['limit'])}
- · this month {usage['used_month']:,} / {lim(usage['limit_month'])} · cost this month ${usage['cost_month_usd']:.4f}</div>
+<div class="card">{team_line}Plan <b>{e(usage['plan'])}</b> · today {usage['used']:,} / {lim(usage['limit'])} tokens
+ · this month {usage['used_month']:,} / {lim(usage['limit_month'])}<br>
+ Cost today ${usage['cost_today_usd']:.4f}{f" / ${usage['limit_usd']:.2f}" if usage['limit_usd'] else ""}
+ · this month ${usage['cost_month_usd']:.4f}{f" / ${usage['limit_month_usd']:.2f}" if usage['limit_month_usd'] else ""}</div>
 {shown}
 <div class="card"><h3 style="margin-top:0">API keys</h3>
 <p class="muted">Use any OpenAI SDK. Calls count against the same quota as the chat.</p>
@@ -150,6 +155,8 @@ def admin(user, users, today_usage, month_usage, plans, daily, models, day, team
 <td><select form="{fid}" name="team">{team_opts(u.get('team'))}</select></td>
 <td><input form="{fid}" name="daily_limit" value="{v(u['daily_limit'])}" placeholder="plan" size="8"></td>
 <td><input form="{fid}" name="monthly_limit" value="{v(u['monthly_limit'])}" placeholder="plan" size="9"></td>
+<td><input form="{fid}" name="daily_usd" value="{v(u.get('daily_usd'))}" placeholder="plan" size="6"></td>
+<td><input form="{fid}" name="monthly_usd" value="{v(u.get('monthly_usd'))}" placeholder="plan" size="6"></td>
 <td>{td[0]:,}<br><span class=muted>{td[1]} req</span></td><td>{tm[0]:,}<br><span class=muted>${tm[1]:.4f}</span></td>
 <td><input form="{fid}" type="checkbox" name="is_admin" {"checked" if u['is_admin'] else ""}></td>
 <td><input form="{fid}" type="checkbox" name="disabled" {"checked" if u['disabled'] else ""}></td>
@@ -170,24 +177,29 @@ def admin(user, users, today_usage, month_usage, plans, daily, models, day, team
         trows += f"""<tr><td><b>{n}</b><form id="{fid}" method="post" action="/admin/teams/{n}"></form></td><td>{tm['members']}</td>
 <td><input form="{fid}" name="daily_limit" value="{v(tm['daily_limit'])}" placeholder="∞" size="9"></td>
 <td><input form="{fid}" name="monthly_limit" value="{v(tm['monthly_limit'])}" placeholder="∞" size="10"></td>
+<td><input form="{fid}" name="daily_usd" value="{v(tm.get('daily_usd'))}" placeholder="∞" size="6"></td>
+<td><input form="{fid}" name="monthly_usd" value="{v(tm.get('monthly_usd'))}" placeholder="∞" size="6"></td>
 <td>{td[0]:,}</td><td>{tmm[0]:,}<br><span class=muted>${tmm[1]:.4f}</span></td><td><button form="{fid}">Save</button></td>
 <td><form method="post" action="/admin/teams/{n}/reset"><button class="sec">Reset today</button></form></td>
 <td><form method="post" action="/admin/teams/{n}/delete"><button class="red">Delete</button></form></td></tr>"""
-    plan_txt = " · ".join(f"<b>{e(p)}</b>: {c.get('daily_tokens') or '∞'}/day, {c.get('monthly_tokens') or '∞'}/month"
-                          for p, c in plans.items())
+    def plan_line(p, c):
+        usd = "".join(f", ${c[k]}/{w}" for k, w in (("daily_usd", "day"), ("monthly_usd", "month")) if c.get(k))
+        return f"<b>{e(p)}</b>: {c.get('daily_tokens') or '∞'} tokens/day, {c.get('monthly_tokens') or '∞'}/month{usd}"
+    plan_txt = " · ".join(plan_line(p, c) for p, c in plans.items())
     return page("Admin", f"""
 <h2>Admin</h2><p class="muted">Today: {e(day)} · Plans: {plan_txt}. Leave a limit blank to use the plan's; 0 = unlimited.</p>
 <div class="card"><h3 style="margin-top:0">Tokens per day (last 14 days)</h3><div style="display:flex;gap:4px;height:150px;align-items:flex-end">{bars}</div></div>
 <div class="card" style="overflow-x:auto"><h3 style="margin-top:0">Users</h3><table>
-<tr><th>User</th><th>Plan</th><th>Team</th><th>Daily limit</th><th>Monthly limit</th><th>Today</th><th>Month</th><th>Admin</th><th>Disabled</th><th></th><th></th></tr>
+<tr><th>User</th><th>Plan</th><th>Team</th><th>Tokens/day</th><th>Tokens/month</th><th>$/day</th><th>$/month</th><th>Today</th><th>Month</th><th>Admin</th><th>Disabled</th><th></th><th></th></tr>
 {urows}</table></div>
 <div class="card" style="overflow-x:auto"><h3 style="margin-top:0">Teams (shared budgets)</h3>
 <p class="muted">A team member must fit both their own limit and the team's. Blank = unlimited.</p><table>
-<tr><th>Team</th><th>Members</th><th>Daily limit</th><th>Monthly limit</th><th>Today</th><th>Month</th><th></th><th></th><th></th></tr>
+<tr><th>Team</th><th>Members</th><th>Tokens/day</th><th>Tokens/month</th><th>$/day</th><th>$/month</th><th>Today</th><th>Month</th><th></th><th></th><th></th></tr>
 {trows}</table>
 <form method="post" action="/admin/teams" style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
 <input name="name" placeholder="New team name" required><input name="daily_limit" placeholder="Daily limit" size="10">
-<input name="monthly_limit" placeholder="Monthly limit" size="11"><button>Create team</button></form></div>
+<input name="monthly_limit" placeholder="Monthly limit" size="11"><input name="daily_usd" placeholder="$/day" size="6">
+<input name="monthly_usd" placeholder="$/month" size="7"><button>Create team</button></form></div>
 <div class="card"><h3 style="margin-top:0">Response cache</h3>
 <p>{'<span class=ok>On</span>' if cache_on else '<span class=muted>Off (enable under cache: in config.yaml)</span>'} ·
 {cache_stats[0]:,} entries · {cache_stats[1]:,} hits</p>

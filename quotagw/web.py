@@ -1,6 +1,8 @@
 """FastAPI app: chat UI, account/API keys, admin, OpenAI-compatible /v1, metrics."""
+import base64
 import json
 import os
+import struct
 import time
 from datetime import date, timedelta
 
@@ -11,7 +13,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from . import templates as T
 from .auth import KEY_PREFIX, LoginLimiter, Sessions, hash_key, hash_password, new_api_key, verify_password
 from .config import Settings, load_settings
-from .gateway import Gateway, GuardrailViolation, ProviderError, QuotaExceeded, UnknownModel, UserDisabled, trim_history
+from .gateway import (BadRequest, Gateway, GuardrailViolation, ProviderError, QuotaExceeded, UnknownModel,
+                      UserDisabled, trim_history)
 from .sso import SSO, SSOError
 
 PASSTHROUGH = ("temperature", "top_p", "stop", "presence_penalty", "frequency_penalty", "seed", "response_format", "user",
@@ -31,8 +34,8 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
     sessions = Sessions(s.secret_key)
     sso = SSO(s.sso, s.secret_key, http_client)
     login_page = lambda msg="": T.login(msg, s.allow_signup, sso.buttons())  # noqa: E731
-    limiter = LoginLimiter()
-    app = FastAPI(title="quotagw", version="0.3.0")
+    limiter = LoginLimiter(redis=gw.quota.redis.r if gw.quota.redis else None)
+    app = FastAPI(title="quotagw", version="0.4.0")
     app.state.gateway = gw
 
     async def t(fn, *a, **kw):
@@ -82,6 +85,8 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
             return HTTPError(404, f"Model '{ex}' not found", "model_not_found")
         if isinstance(ex, UserDisabled):
             return HTTPError(403, "Account disabled", "account_disabled")
+        if isinstance(ex, BadRequest):
+            return HTTPError(400, str(ex), "invalid_request_error")
         if isinstance(ex, ProviderError):
             return HTTPError(502, f"Upstream error: {ex}", "upstream_error")
         return HTTPError(500, "Internal error", "internal_error")
@@ -179,17 +184,25 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
             return HTMLResponse(login_page(f"Sign-in failed: {ex}"), status_code=401)
         cfg = sso.providers[name]
         u = await t(store.get_user, info["username"])
+        team = info.get("team") or (None if u else cfg.get("default_team"))  # group mapping wins over default
+        if team and not await t(store.get_team, team):
+            await t(store.create_team, team)
         if not u:
             if not cfg.get("auto_create", True):
                 return HTMLResponse(login_page("No account for this email. Ask an admin."), status_code=403)
-            team = cfg.get("default_team")
-            if team and not await t(store.get_team, team):
-                await t(store.create_team, team)
             first = await t(store.count_users) == 0
             await t(store.create_user, info["username"], "", "", cfg.get("default_plan") or s.default_plan,
-                    first or info["username"] in s.admin_users, team, f"sso:{name}")
+                    first or info["admin"] or info["username"] in s.admin_users, team, f"sso:{name}")
         elif u["disabled"]:
             return HTMLResponse(login_page("Account disabled"), status_code=403)
+        elif cfg.get("sync_on_login", True):  # keep team/admin in step with the identity provider's groups
+            changes = {}
+            if info.get("team") and info["team"] != u["team"]:
+                changes["team"] = info["team"]
+            if info["admin"] and not u["is_admin"]:
+                changes["is_admin"] = 1
+            if changes:
+                await t(store.update_user, info["username"], **changes)
         r = login_cookie(info["username"])
         r.delete_cookie("sso_nonce")
         return r
@@ -245,6 +258,7 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
         num = lambda k: int(f[k]) if str(f.get(k, "")).strip().lstrip("-").isdigit() else None  # noqa: E731
         fields = {"plan": f.get("plan") if f.get("plan") in s.plans else None,
                   "daily_limit": num("daily_limit"), "monthly_limit": num("monthly_limit"),
+                  "daily_usd": money(f.get("daily_usd")), "monthly_usd": money(f.get("monthly_usd")),
                   "is_admin": 1 if f.get("is_admin") else 0, "disabled": 1 if f.get("disabled") else 0}
         if "team" in f:
             team = str(f.get("team") or "").strip()
@@ -262,6 +276,13 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
         await t(gw.quota.reset_today, username)
         return RedirectResponse("/admin", status_code=303)
 
+    def money(v):
+        try:
+            x = float(str(v).strip().lstrip("$"))
+            return x if x >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
     def team_name_ok(name: str) -> bool:
         return 1 <= len(name) <= 40 and name.replace("_", "").replace("-", "").replace(".", "").isalnum()
 
@@ -273,7 +294,8 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
         num = lambda k: int(f[k]) if str(f.get(k, "")).strip().isdigit() else None  # noqa: E731
         if team_name_ok(name):
             try:
-                await t(store.create_team, name, num("daily_limit"), num("monthly_limit"))
+                await t(store.create_team, name, num("daily_limit"), num("monthly_limit"),
+                        money(f.get("daily_usd")), money(f.get("monthly_usd")))
             except ValueError:
                 pass
         return RedirectResponse("/admin", status_code=303)
@@ -283,7 +305,8 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
         await admin_user(req)
         f = await req.form()
         num = lambda k: int(f[k]) if str(f.get(k, "")).strip().isdigit() else None  # noqa: E731
-        await t(store.update_team, name, num("daily_limit"), num("monthly_limit"))
+        await t(store.update_team, name, num("daily_limit"), num("monthly_limit"),
+                money(f.get("daily_usd")), money(f.get("monthly_usd")))
         return RedirectResponse("/admin", status_code=303)
 
     @app.post("/admin/teams/{name}/reset")
@@ -383,8 +406,28 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
     @app.get("/v1/models")
     async def v1_models(req: Request):
         await api_user(req)
-        return {"object": "list", "data": [{"id": m, "object": "model", "created": 0, "owned_by": "quotagw"}
-                                           for m in gw.router.model_names()]}
+        return {"object": "list", "data": [{"id": m, "object": "model", "created": 0, "owned_by": "quotagw", "mode": mode}
+                                           for mode in ("chat", "embedding") for m in gw.router.model_names(mode)]}
+
+    @app.post("/v1/embeddings")
+    async def v1_embeddings(req: Request):
+        u = await api_user(req)
+        body = await req.json()
+        params = {k: body[k] for k in ("dimensions",) if k in body}
+        try:
+            r = await gw.embed(u["username"], body.get("input"), model=body.get("model"), params=params,
+                               source="api", user=u)
+        except Exception as ex:
+            raise map_error(ex)
+        b64 = body.get("encoding_format") == "base64"
+
+        def enc(v):
+            return base64.b64encode(struct.pack(f"<{len(v)}f", *v)).decode() if b64 else v
+        q = await t(gw.quota.usage, u["username"], u)
+        return JSONResponse({"object": "list", "model": r.model,
+                             "data": [{"object": "embedding", "index": i, "embedding": enc(v)} for i, v in enumerate(r.vectors)],
+                             "usage": {"prompt_tokens": r.prompt_tokens, "total_tokens": r.prompt_tokens}},
+                            headers=quota_headers(q))
 
     def quota_headers(q: dict) -> dict:
         h = {"x-quota-limit-day": str(q["limit"] or "unlimited"), "x-quota-used-day": str(q["used"]),
@@ -480,9 +523,8 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None,
             for r in rows:
                 lines.append(f'{name}{{model="{r[0]}",status="{r[1]}"}} {r[idx]}')
         lines.append("# TYPE qgw_deployment_cooling gauge")
-        now = time.time()
-        for d in gw.router.deployments:
-            lines.append(f'qgw_deployment_cooling{{deployment="{d.label}",model="{d.model_name}"}} {int(d.cooldown_until > now)}')
+        for d in gw.router.all:
+            lines.append(f'qgw_deployment_cooling{{deployment="{d.label}",model="{d.model_name}"}} {int(gw.router.is_cooling(d))}')
         return "\n".join(lines) + "\n"
 
     return app

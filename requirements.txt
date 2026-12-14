@@ -4,6 +4,7 @@ httpx>=0.27
 itsdangerous
 python-multipart
 pyyaml
+pyjwt[crypto]      # verifies SSO ID tokens
 
 # optional, pick what you use:
 # duckdb             # DATABASE_URL=duckdb:///app.duckdb
@@ -11,3 +12,4 @@ pyyaml
 # redis              # REDIS_URL=redis://...
 # tiktoken           # exact token counts
 # boto3              # provider: bedrock
+# opentelemetry-sdk opentelemetry-exporter-otlp-proto-http   # callbacks: otel

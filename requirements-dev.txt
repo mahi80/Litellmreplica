@@ -5,4 +5,6 @@ fakeredis[lua]
 psycopg[binary]
 tiktoken
 boto3
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
 pytest

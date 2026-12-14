@@ -28,7 +28,7 @@ def test_signup_chat_history_and_admin(tmp_path):
     assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
     assert c.get("/api/usage").json()["used"] == 100
     assert "Users" in c.get("/admin").text
-    assert c.get("/api/models").json() == ["default", "claude", "gemini", "bedrock"]
+    assert c.get("/api/models").json() == ["default", "claude", "gemini", "bedrock"]  # chat models only
 
 
 def test_quota_429_and_admin_reset(tmp_path):

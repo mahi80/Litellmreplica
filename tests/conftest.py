@@ -22,6 +22,13 @@ MODEL_LIST = [
     {"model_name": "claude", "provider": "anthropic", "model": "claude-haiku", "api_key": "k"},
     {"model_name": "gemini", "provider": "gemini", "model": "gemini-flash", "api_key": "g"},
     {"model_name": "bedrock", "provider": "bedrock", "model": "us.anthropic.claude-haiku", "aws_region": "us-east-1"},
+    {"model_name": "embed", "mode": "embedding", "provider": "openai", "model": "text-embedding-3-small",
+     "api_base": "https://down.example/v1"},
+    {"model_name": "embed", "mode": "embedding", "provider": "openai", "model": "text-embedding-3-small",
+     "api_base": "https://up.example/v1"},
+    {"model_name": "gemini-embed", "mode": "embedding", "provider": "gemini", "model": "gemini-embedding-001", "api_key": "g"},
+    {"model_name": "titan", "mode": "embedding", "provider": "bedrock", "model": "amazon.titan-embed-text-v2:0",
+     "aws_region": "us-east-1"},
 ]
 LAST: dict = {}          # last request body per upstream, for assertions
 PNG = "data:image/png;base64,iVBORw0KGgo="
@@ -41,14 +48,23 @@ def _vec(text):  # toy embedding: letter histogram, so similar sentences are clo
 
 def fake_upstream(req: httpx.Request):
     url = str(req.url)
-    body = json.loads(req.content) if req.content and req.method == "POST" and b"{" in req.content[:1] else None
+    body = json.loads(req.content) if req.content and req.method in ("POST", "PUT") and req.content[:1] == b"{" else None
     if "down.example" in url:
         return httpx.Response(503, text="unavailable")
     if url.endswith("/embeddings"):
         LAST["embed"] = body
-        return httpx.Response(200, json={"data": [{"index": i, "embedding": _vec(t)} for i, t in enumerate(body["input"])]})
+        return httpx.Response(200, json={"data": [{"index": i, "embedding": _vec(t)} for i, t in enumerate(body["input"])],
+                                         "usage": {"prompt_tokens": 7 * len(body["input"]), "total_tokens": 7 * len(body["input"])}})
+    if ":batchEmbedContents" in url:
+        LAST["gemini_embed"] = body
+        return httpx.Response(200, json={"embeddings": [{"values": _vec(r["content"]["parts"][0]["text"])} for r in body["requests"]]})
     if "idp.example" in url or "github.com" in url:
         return sso_upstream(req, url)
+    if "qdrant.example" in url:
+        return qdrant_upstream(req, url, body)
+    if "hooks.example" in url or "langfuse.example" in url:
+        LAST.setdefault("hooks", []).append({"url": url, "headers": dict(req.headers), "body": req.content})
+        return httpx.Response(500 if "broken" in url else 200, json={})
     if "anthropic" in url:
         LAST["anthropic"] = body
         if body.get("tools"):
@@ -87,19 +103,87 @@ def fake_upstream(req: httpx.Request):
     ]))
 
 
+QDRANT: dict = {}
+
+
+def qdrant_upstream(req, url, body):
+    """Tiny in-memory Qdrant: collections, upsert, filtered cosine search."""
+    import math
+    import re
+    from urllib.parse import urlparse
+    path = urlparse(url).path
+    m = re.match(r"/collections/([^/]+)(/points(/search)?)?$", path)
+    name = m.group(1)
+    col = QDRANT.get(name)
+    if req.method == "GET":
+        return httpx.Response(200 if col is not None else 404, json={"result": {}})
+    if req.method == "PUT" and not m.group(2):
+        QDRANT[name] = {"size": body["vectors"]["size"], "points": {}}
+        return httpx.Response(200, json={"result": True})
+    if req.method == "PUT":
+        for p in body["points"]:
+            col["points"][p["id"]] = p
+        return httpx.Response(200, json={"result": {"status": "completed"}})
+    must = {c["key"]: c for c in body["filter"]["must"]}
+
+    def cos(a, b):
+        return sum(x * y for x, y in zip(a, b)) / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)) or 1)
+    hits = [{"id": p["id"], "score": cos(body["vector"], p["vector"]), "payload": p["payload"]}
+            for p in col["points"].values()
+            if p["payload"]["model"] == must["model"]["match"]["value"] and p["payload"]["created"] >= must["created"]["range"]["gte"]]
+    hits.sort(key=lambda h: -h["score"])
+    return httpx.Response(200, json={"result": hits[: body["limit"]]})
+
+
+_IDP_KEY = None
+
+
+def idp_key():
+    global _IDP_KEY
+    if _IDP_KEY is None:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        _IDP_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return _IDP_KEY
+
+
+def make_id_token(sub, email, nonce, groups, aud="cid", iss="https://idp.example", exp_in=300, key=None, kid="k1"):
+    import time as _t
+
+    import jwt
+    claims = {"iss": iss, "aud": aud, "sub": sub, "email": email, "email_verified": True, "nonce": nonce,
+              "iat": int(_t.time()), "exp": int(_t.time()) + exp_in, "groups": groups}
+    return jwt.encode(claims, key or idp_key(), algorithm="RS256", headers={"kid": kid})
+
+
 def sso_upstream(req, url):
+    """Fake OIDC IdP + GitHub. The auth code encodes the user: "alice|group-a,group-b"."""
     from urllib.parse import parse_qs
+
+    import jwt
     if url.endswith("/.well-known/openid-configuration"):
-        return httpx.Response(200, json={"authorization_endpoint": "https://idp.example/authorize",
+        return httpx.Response(200, json={"issuer": "https://idp.example",
+                                         "authorization_endpoint": "https://idp.example/authorize",
                                          "token_endpoint": "https://idp.example/token",
-                                         "userinfo_endpoint": "https://idp.example/userinfo"})
+                                         "userinfo_endpoint": "https://idp.example/userinfo",
+                                         "jwks_uri": "https://idp.example/jwks"})
+    if url.endswith("/jwks"):
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(idp_key().public_key()))
+        return httpx.Response(200, json={"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS256"}]})
     if url.endswith("/token") or url.endswith("/access_token"):
         form = parse_qs(req.content.decode())
         LAST["token_form"] = form
-        return httpx.Response(200, json={"access_token": "at-" + form["code"][0], "token_type": "Bearer"})
+        code = form["code"][0]
+        who, _, groups = code.partition("|")
+        out = {"access_token": "at-" + code, "token_type": "Bearer"}
+        if "idp.example" in url and not LAST.get("omit_id_token"):
+            out["id_token"] = LAST.pop("forged_id_token", None) or make_id_token(
+                who, f"{who}@acme.com", LAST.get("nonce", ""), [g for g in groups.split(",") if g])
+        return httpx.Response(200, json=out)
     if url.endswith("/userinfo"):
-        who = req.headers["authorization"].split("at-")[1]
-        return httpx.Response(200, json={"email": f"{who}@acme.com", "email_verified": True, "name": who.title()})
+        who = req.headers["authorization"].split("at-")[1].partition("|")[0]
+        return httpx.Response(200, json={"sub": who, "email": f"{who}@acme.com", "email_verified": True, "name": who.title()})
+    if url.endswith("/user/teams"):
+        return httpx.Response(200, json=[{"slug": "platform", "organization": {"login": "acme-gh"}}])
     if url.endswith("/user"):
         return httpx.Response(200, json={"login": "octo", "name": "Octo", "email": None})
     if url.endswith("/user/emails"):
@@ -111,6 +195,12 @@ class FakeBedrock:
     """Stands in for boto3's bedrock-runtime client."""
     def __init__(self):
         self.requests = []
+
+    def invoke_model(self, modelId, body):
+        import io
+        b = json.loads(body)
+        self.requests.append({"modelId": modelId, **b})
+        return {"body": io.BytesIO(json.dumps({"embedding": _vec(b["inputText"]), "inputTextTokenCount": 5}).encode())}
 
     def converse_stream(self, **req):
         self.requests.append(req)
@@ -173,7 +263,7 @@ def fake_client():
 def make_gateway(url, redis=None, daily=200, monthly=0, **kw):
     s = Settings(database_url=url, plans={"free": {"daily_tokens": daily, "monthly_tokens": monthly},
                                           "pro": {"daily_tokens": 0, "monthly_tokens": 0}},
-                 model_list=MODEL_LIST, pricing={"gpt-4o-mini": {"input": 0.15, "output": 0.60}},
+                 model_list=MODEL_LIST, pricing={"gpt-4o-mini": {"input": 0.15, "output": 0.60}, **kw.pop("pricing", {})},
                  guardrails=kw.pop("guardrails", {}), **kw)
     client = fake_client()
     gw = Gateway(s, router=Router(MODEL_LIST, retries=0, client=client), redis=redis or "")

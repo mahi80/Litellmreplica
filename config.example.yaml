@@ -14,9 +14,9 @@ quota:
   timezone: Asia/Kolkata                    # defines when "today" and "this month" roll over
   default_plan: free
 
-plans:                                      # 0 or missing = unlimited
-  free: {daily_tokens: 50000, monthly_tokens: 1000000}
-  pro:  {daily_tokens: 500000, monthly_tokens: 10000000}
+plans:                                      # 0 or missing = unlimited; tokens and $ limits combine
+  free: {daily_tokens: 50000, monthly_tokens: 1000000, daily_usd: 0.50, monthly_usd: 5}
+  pro:  {daily_tokens: 500000, monthly_tokens: 10000000, monthly_usd: 100}
   internal: {daily_tokens: 0, monthly_tokens: 0}
 
 # Same model_name twice = one group (fallback order, or shuffled with strategy: shuffle)
@@ -58,6 +58,23 @@ model_list:
     api_key: os.environ/OPENAI_API_KEY
     max_tokens_param: max_completion_tokens # o-series / reasoning models
 
+  # ---- embedding models (served at /v1/embeddings, same quota) ----
+  - model_name: embed
+    mode: embedding
+    provider: openai
+    model: text-embedding-3-small
+    api_key: os.environ/OPENAI_API_KEY
+  - model_name: gemini-embed
+    mode: embedding
+    provider: gemini
+    model: gemini-embedding-001
+    api_key: os.environ/GEMINI_API_KEY
+  - model_name: titan-embed
+    mode: embedding
+    provider: bedrock                       # Titan (amazon.titan-embed-*) or Cohere (cohere.embed-*)
+    model: amazon.titan-embed-text-v2:0
+    aws_region: us-east-1
+
   - model_name: local
     provider: openai                        # any OpenAI-compatible server
     model: llama3.1
@@ -72,7 +89,8 @@ router:
     default: [claude]
 
 pricing:                                    # USD per 1M tokens (examples: check your provider's current prices)
-  gpt-4o-mini: {input: 0.15, output: 0.60}
+  gpt-4o-mini: {input: 0.15, output: 0.60}   # $ limits only count models listed here
+  text-embedding-3-small: {input: 0.02}
 
 guardrails:
   mask_pii: false                           # mask email, phone, PAN, Aadhaar, card numbers before sending
@@ -91,6 +109,8 @@ cache:
   # semantic:                               # reuse answers to similar single-turn questions
   #   threshold: 0.95
   #   embedding_model: {provider: openai, model: text-embedding-3-small, api_key: os.environ/OPENAI_API_KEY}
+  #   vector_store: {type: sql}             # sql (default) | pgvector (with Postgres) | qdrant:
+  #   vector_store: {type: qdrant, url: http://localhost:6333, api_key: os.environ/QDRANT_API_KEY, collection: quotagw_cache}
 
 # Teams (shared budgets) are created in the Admin page. SSO users can be auto-assigned with default_team.
 sso:
@@ -101,6 +121,10 @@ sso:
   #   client_secret: os.environ/GOOGLE_CLIENT_SECRET
   #   allowed_domains: [acme.com]
   #   default_team: acme
+  #   groups_claim: groups                  # map IdP groups to teams / admins (synced at each login)
+  #   group_teams: {"eng@acme.com": eng, "sales@acme.com": sales}
+  #   admin_groups: ["platform-admins@acme.com"]
+  #   allowed_groups: ["staff@acme.com"]    # optional: only these groups may sign in
   # microsoft:
   #   label: Microsoft
   #   issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
@@ -110,3 +134,15 @@ sso:
   #   type: github
   #   client_id: os.environ/GITHUB_CLIENT_ID
   #   client_secret: os.environ/GITHUB_CLIENT_SECRET
+
+callbacks:                                  # one event per request; sent in the background
+  # - type: langfuse
+  #   host: https://cloud.langfuse.com
+  #   public_key: os.environ/LANGFUSE_PUBLIC_KEY
+  #   secret_key: os.environ/LANGFUSE_SECRET_KEY
+  #   include_content: true                 # default false: usage/metadata only, no prompts or answers
+  # - type: otel
+  #   endpoint: http://localhost:4318/v1/traces
+  # - type: webhook
+  #   url: https://example.com/llm-events
+  #   secret: os.environ/WEBHOOK_SECRET     # X-Quotagw-Signature: sha256=<HMAC of body>

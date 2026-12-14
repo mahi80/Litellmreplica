@@ -114,3 +114,19 @@ async def stream_gemini(client: httpx.AsyncClient, d: Deployment, messages, max_
     if usage:
         yield "usage", {"prompt_tokens": usage.get("promptTokenCount", 0),
                         "completion_tokens": usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)}
+
+
+async def embed_gemini(client: httpx.AsyncClient, d: Deployment, inputs: list[str], params: dict):
+    """batchEmbedContents -> (vectors, None): Gemini doesn't report embedding token usage."""
+    req = []
+    for t in inputs:
+        item = {"model": f"models/{d.model}", "content": {"parts": [{"text": t}]}}
+        if params.get("dimensions"):
+            item["outputDimensionality"] = params["dimensions"]
+        if d.extra.get("task_type"):
+            item["taskType"] = d.extra["task_type"]
+        req.append(item)
+    r = await client.post(f"{d.api_base}/v1beta/models/{d.model}:batchEmbedContents", json={"requests": req},
+                          headers={"x-goog-api-key": d.api_key, **d.extra_headers})
+    await raise_for_status(r)
+    return [e["values"] for e in r.json()["embeddings"]], None

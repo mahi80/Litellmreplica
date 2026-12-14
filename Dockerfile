@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt duckdb "psycopg[binary]" redis tiktoken boto3
+RUN pip install --no-cache-dir -r requirements.txt duckdb "psycopg[binary]" redis tiktoken boto3 opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
 COPY quotagw ./quotagw
 COPY app.py config.example.yaml ./
 ENV DATABASE_URL=sqlite:////data/app.db

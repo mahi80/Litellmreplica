@@ -33,12 +33,23 @@ async def stream_openai(client: httpx.AsyncClient, d: Deployment, messages, max_
                     yield "finish", ch["finish_reason"]
 
 
-async def embed(client: httpx.AsyncClient, d: Deployment, texts: list[str]) -> list[list[float]]:
-    """OpenAI-compatible /embeddings (used by the semantic cache)."""
+async def embed_openai(client: httpx.AsyncClient, d: Deployment, inputs: list[str], params: dict):
+    """OpenAI-compatible /embeddings -> (vectors, prompt_tokens or None)."""
     if d.provider == "azure":
         url, headers = f"{d.api_base}/embeddings?api-version={d.api_version or '2024-10-21'}", {"api-key": d.api_key}
     else:
         url, headers = f"{d.api_base}/embeddings", ({"Authorization": f"Bearer {d.api_key}"} if d.api_key else {})
-    r = await client.post(url, json={"model": d.model, "input": texts}, headers={**headers, **d.extra_headers})
+    body = {"model": d.model, "input": inputs}
+    if params.get("dimensions"):
+        body["dimensions"] = params["dimensions"]
+    r = await client.post(url, json=body, headers={**headers, **d.extra_headers})
     await raise_for_status(r)
-    return [x["embedding"] for x in sorted(r.json()["data"], key=lambda x: x["index"])]
+    data = r.json()
+    vectors = [x["embedding"] for x in sorted(data["data"], key=lambda x: x["index"])]
+    return vectors, (data.get("usage") or {}).get("prompt_tokens")
+
+
+async def embed(client: httpx.AsyncClient, d: Deployment, texts: list[str]) -> list[list[float]]:
+    """Vectors only (used by the semantic cache)."""
+    from .router import EMBEDDERS
+    return (await EMBEDDERS.get(d.provider, embed_openai)(client, d, texts, {}))[0]

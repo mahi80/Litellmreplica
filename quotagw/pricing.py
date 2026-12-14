@@ -12,6 +12,14 @@ class Pricing:
     def __init__(self, table: dict | None = None):
         self.table = table or {}
 
+    def rates(self, *names: str) -> tuple[float, float]:
+        """$ per input token, $ per output token for the first priced name."""
+        for n in names:
+            p = self.table.get(n)
+            if p:
+                return float(p.get("input", 0)) / 1_000_000, float(p.get("output", 0)) / 1_000_000
+        return 0.0, 0.0
+
     def cost(self, prompt: int, completion: int, *names: str) -> float:
         for n in names:
             p = self.table.get(n)

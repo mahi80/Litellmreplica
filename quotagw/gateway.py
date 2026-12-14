@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 import anyio
 
+from .callbacks import Callbacks
 from .cache import ResponseCache
 from .guardrails import GuardrailViolation, Guardrails  # noqa: F401  (re-exported)
 from .pricing import Pricing
@@ -29,6 +30,20 @@ class UnknownModel(Exception):
 
 class UserDisabled(Exception):
     pass
+
+
+class BadRequest(Exception):
+    pass
+
+
+@dataclass
+class EmbedResult:
+    vectors: list
+    model: str
+    deployment: str
+    prompt_tokens: int
+    cost_usd: float
+    usage_exact: bool
 
 
 @dataclass
@@ -92,28 +107,39 @@ class Gateway:
         self.quota = Quota(self.store, settings.plans, settings.default_plan, settings.timezone,
                            redis if redis is not None else settings.redis_url)
         self.router = router or Router.from_settings(settings)
+        if self.quota.redis:  # share provider cooldowns across instances
+            from .providers.router import RedisCooldowns
+            self.router.cooldowns = RedisCooldowns(self.quota.redis.r)
         self.pricing = Pricing(settings.pricing)
         self.guard = Guardrails(settings.guardrails)
         self.cache = ResponseCache(self.store, getattr(settings, "cache", None), self.router.client)
+        self.callbacks = Callbacks.from_config(getattr(settings, "callbacks", None), self.router.client)
+
+    def _emit(self, kind, username, user, model, status, start, *, result=None, deployment=None, prompt=0,
+              completion=0, cost=0.0, error=None, source="", inputs=None, output=None, cached=False, finish=None):
+        """Hand one event to the callbacks (Langfuse / OTel / webhook). Never raises."""
+        if not self.callbacks.sinks:
+            return
+        try:
+            dep = deployment or (result.deployment if result else None)
+            ev = {"id": uuid.uuid4().hex, "type": kind, "status": status, "username": username,
+                  "team": (user or {}).get("team"), "model": model, "deployment": dep,
+                  "provider_model": dep.split("/", 1)[1] if dep and "/" in dep else None,
+                  "start": start, "end": time.time(), "latency_ms": int((time.time() - start) * 1000),
+                  "prompt_tokens": result.prompt_tokens if result else prompt,
+                  "completion_tokens": result.completion_tokens if result else completion,
+                  "total_tokens": (result.total_tokens if result else prompt + completion),
+                  "cost_usd": result.cost_usd if result else cost, "cached": cached,
+                  "finish_reason": (result.finish_reason if result else finish), "error": error, "source": source}
+            if inputs is not None:
+                ev["input"] = inputs
+                ev["output"] = output
+            self.callbacks.emit(ev)
+        except Exception:
+            pass
 
     async def _t(self, fn, *a, **kw):
         return await anyio.to_thread.run_sync(lambda: fn(*a, **kw))
-
-    def _blocked(self, usage, prompt_est):
-        inf = float("inf")
-        d_rem = usage["limit"] - usage["used"] - usage["reserved"] if usage["limit"] else inf
-        m_rem = usage["limit_month"] - usage["used_month"] - usage["reserved"] if usage["limit_month"] else inf
-        rems = {"daily": (d_rem, usage["used"], usage["limit"]), "monthly": (m_rem, usage["used_month"], usage["limit_month"])}
-        team = usage.get("team")
-        if team:
-            if team["limit"]:
-                rems["team_daily"] = (team["limit"] - team["used"] - team["reserved"], team["used"], team["limit"])
-            if team["limit_month"]:
-                rems["team_monthly"] = (team["limit_month"] - team["used_month"] - team["reserved"],
-                                        team["used_month"], team["limit_month"])
-        scope = min(rems, key=lambda k: rems[k][0])
-        _, used, limit = rems[scope]
-        return QuotaExceeded(scope, used, limit, self.quota.resets_at(scope))
 
     async def stream(self, username: str, messages: list[dict], model: str | None = None,
                      max_tokens: int | None = None, params: dict | None = None, source: str = "ui",
@@ -132,23 +158,27 @@ class Gateway:
         cap = self.router.max_output(model)
         out = min(max_tokens or cap, cap)
         usage = await self._t(self.quota.usage, username, user)
-        if usage["remaining"] is not None:
-            out = min(out, usage["remaining"] - prompt_est)
-            if out < MIN_OUTPUT:
-                err = self._blocked(usage, prompt_est)
-                await self._t(self._log, username, usage["day"], model, None, 0, 0, 0, 0.0, 0, "blocked", source, err.scope)
-                raise err
+        try:
+            out, est_cost = await self._fit(username, usage, model, tk_model, prompt_est, out, source)
+        except QuotaExceeded as qe:
+            self._emit("chat", username, user, model, "blocked", time.time(), error=str(qe), source=source)
+            raise
 
         # ---------------- cache ----------------
         cache_key = cache_vec = None
         if self.cache.applies(params):
             hit, cache_key, cache_vec = await self.cache.lookup(self._t, model, messages, params, max_tokens)
             if hit:
+                t_hit = time.time()
                 async for ev in self._serve_hit(username, user, model, hit, source, usage["day"]):
+                    if ev[0] == "done":
+                        self._emit("chat", username, user, model, "cache_hit", t_hit, result=ev[1], cached=True,
+                                   source=source, inputs=messages,
+                                   output={"text": ev[1].text, "tool_calls": ev[1].tool_calls})
                     yield ev
                 return
 
-        res = await self._t(self.quota.reserve, username, user, prompt_est + out)
+        res = await self._t(self.quota.reserve, username, user, prompt_est + out, est_cost)
         t0, text, real, dep, finished, err = time.time(), "", None, None, False, None
         calls, finish = _ToolCalls(), None
         try:
@@ -173,6 +203,12 @@ class Gateway:
             with anyio.CancelScope(shield=True):  # always settle, even if the client disconnected
                 result = await self._t(self._settle, res, model, dep, text, real, prompt_est, t0, source, err,
                                        calls.list(), finish)
+                status = "ok" if err is None else ("cancelled" if isinstance(err, (GeneratorExit, asyncio.CancelledError))
+                                                   else "error")
+                self._emit("chat", username, user, model, status, t0, result=result,
+                           deployment=dep.label if dep else None, source=source,
+                           error=None if err is None else str(err)[:300], inputs=messages,
+                           output={"text": text, "tool_calls": calls.list()} if (text or calls.calls) else None)
         if finished and result:
             if cache_key:
                 try:
@@ -180,6 +216,23 @@ class Gateway:
                 except Exception:
                     pass
             yield "done", result
+
+    async def _fit(self, username, usage, model, provider_model, prompt_est, out, source):
+        """Shrink max_tokens to what's left in tokens AND $; raise QuotaExceeded if < MIN_OUTPUT fits."""
+        pin, pout = self.pricing.rates(provider_model, model)
+        prompt_cost = prompt_est * pin
+        if usage["remaining"] is not None:
+            out = min(out, usage["remaining"] - prompt_est)
+        if usage["remaining_usd"] is not None and pout > 0:
+            out = min(out, int((usage["remaining_usd"] - prompt_cost) / pout))
+        broke = usage["remaining_usd"] is not None and usage["remaining_usd"] <= 0  # $ cap fully used
+        if out < MIN_OUTPUT or broke:
+            err = (self.quota.exceeded(usage, prompt_est + MIN_OUTPUT, max(prompt_cost + MIN_OUTPUT * pout, 1e-9))
+                   or QuotaExceeded(usage["blocked_by"] or "daily", usage["used"], usage["limit"],
+                                    self.quota.resets_at(usage["blocked_by"] or "daily")))
+            await self._t(self._log, username, usage["day"], model, None, 0, 0, 0, 0.0, 0, "blocked", source, err.scope)
+            raise err
+        return out, prompt_cost + out * pout
 
     async def _serve_hit(self, username, user, model, hit, source, day):
         p, c = hit["prompt_tokens"], hit["completion_tokens"]
@@ -198,6 +251,59 @@ class Gateway:
         yield "done", Result(f"chatcmpl-{uuid.uuid4().hex[:24]}", model, "cache", hit.get("text") or "",
                              p if charged else 0, c if charged else 0, charged, 0.0, 0, True,
                              hit.get("tool_calls") or [], hit.get("finish_reason") or "stop", True)
+
+    async def embed(self, username: str, inputs, model: str | None = None, params: dict | None = None,
+                    source: str = "api", user: dict | None = None) -> EmbedResult:
+        """Embeddings with the same quota, $ limits, fallbacks, logging and callbacks as chat."""
+        params = params or {}
+        if isinstance(inputs, str):
+            inputs = [inputs]
+        if not isinstance(inputs, list) or not inputs or not all(isinstance(x, str) for x in inputs):
+            raise BadRequest("'input' must be a string or a non-empty list of strings")
+        if len(inputs) > 2048:
+            raise BadRequest("at most 2048 inputs per request")
+        model = model or self.router.default_model("embedding")
+        if not self.router.has_model(model, "embedding"):
+            raise UnknownModel(model)
+        user = user if user is not None else await self._t(self.store.get_user, username)
+        if user and user.get("disabled"):
+            raise UserDisabled(username)
+        if self.guard.blocked or self.guard.mask:
+            inputs = [m["content"] for m in self.guard.apply([{"role": "user", "content": x} for x in inputs])]
+
+        tk_model = self.router.candidates(model, "embedding")[0].model
+        est = sum(count_text(x, tk_model) for x in inputs)
+        pin, _ = self.pricing.rates(tk_model, model)
+        usage = await self._t(self.quota.usage, username, user)
+        err = self.quota.exceeded(usage, est, max(est * pin, 1e-9) if usage["remaining_usd"] is not None else 0)
+        if err:
+            await self._t(self._log, username, usage["day"], model, None, 0, 0, 0, 0.0, 0, "blocked", source, err.scope)
+            self._emit("embedding", username, user, model, "blocked", time.time(), error=str(err), source=source)
+            raise err
+        res = await self._t(self.quota.reserve, username, user, est, est * pin)
+        t0, out = time.time(), None
+        try:
+            vectors, tokens, dep = await self.router.embed(model, inputs, params)
+            exact = bool(tokens)
+            tokens = int(tokens or est)
+            cost = self.pricing.cost(tokens, 0, dep.model, model)
+            out = EmbedResult(vectors, model, dep.label, tokens, cost, exact)
+            return out
+        finally:
+            with anyio.CancelScope(shield=True):
+                latency = int((time.time() - t0) * 1000)
+                if out:
+                    await self._t(self.quota.commit, res, out.prompt_tokens, 0, out.prompt_tokens, out.cost_usd)
+                    await self._t(self._log, username, res.day, model, out.deployment, out.prompt_tokens, 0,
+                                  out.prompt_tokens, out.cost_usd, latency, "ok", source + ":embed", None)
+                    self._emit("embedding", username, user, model, "ok", t0, deployment=out.deployment,
+                               prompt=out.prompt_tokens, cost=out.cost_usd, source=source, inputs=inputs,
+                               output={"count": len(out.vectors), "dims": len(out.vectors[0]) if out.vectors else 0})
+                else:
+                    await self._t(self.quota.release, res)
+                    await self._t(self._log, username, res.day, model, None, 0, 0, 0, 0.0, latency, "error",
+                                  source + ":embed", None)
+                    self._emit("embedding", username, user, model, "error", t0, source=source, inputs=inputs)
 
     async def chat(self, username, messages, **kw) -> Result:
         result = None

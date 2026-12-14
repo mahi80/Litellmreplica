@@ -12,6 +12,7 @@ Every adapter is an async generator of normalised events:
   ("finish", "stop" | "length" | "tool_calls" | "content_filter")
 """
 import base64
+import hashlib
 import json
 from dataclasses import dataclass, field
 
@@ -46,6 +47,16 @@ class Deployment:
     @property
     def label(self):
         return f"{self.provider}/{self.model}"
+
+    @property
+    def mode(self) -> str:
+        return self.extra.get("mode", "chat")
+
+    @property
+    def uid(self) -> str:
+        """Stable id across instances (for shared cooldowns)."""
+        raw = f"{self.model_name}|{self.provider}|{self.model}|{self.api_base}"
+        return hashlib.sha1(raw.encode()).hexdigest()[:12]
 
     @classmethod
     def from_dict(cls, d: dict) -> "Deployment":
