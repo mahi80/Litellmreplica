@@ -47,9 +47,11 @@ def test_mask_pii():
 
 
 def test_trim_history():
-    msgs = [{"role": "system", "content": "s"}] + [{"role": "user", "content": "x" * 400}] * 30
+    from quotagw.tokens import count_messages
+    msgs = [{"role": "system", "content": "s"}] + [{"role": "user", "content": f"msg {i} " + "lorem ipsum " * 40} for i in range(30)]
     out = trim_history(msgs, token_budget=500, max_messages=20)
-    assert out[0]["role"] == "system" and 1 <= len(out) - 1 <= 5
+    assert out[0]["role"] == "system" and out[-1] == msgs[-1]   # newest turn always kept
+    assert 2 <= len(out) <= 21 and count_messages(out) <= 500   # within budget, whatever the tokenizer
 
 
 @pytest.fixture
