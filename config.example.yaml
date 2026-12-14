@@ -1,0 +1,65 @@
+# Copy to config.yaml. Strings written as os.environ/NAME are read from the environment.
+# Without a config.yaml, the env vars in README (LLM_BASE_URL, LLM_API_KEY...) are used instead.
+
+general_settings:
+  database_url: sqlite:///app.db            # duckdb:///app.duckdb | postgresql://user:pw@host:5432/quotagw
+  # redis_url: redis://localhost:6379/0     # shared, atomic quota counter for multi-instance deployments
+  secret_key: os.environ/SECRET_KEY
+  allow_signup: true
+  admin_users: [mahi]                       # the first user to sign up is always admin
+  # metrics_token: os.environ/METRICS_TOKEN # protect /metrics
+
+quota:
+  timezone: Asia/Kolkata                    # defines when "today" and "this month" roll over
+  default_plan: free
+
+plans:                                      # 0 or missing = unlimited
+  free: {daily_tokens: 50000, monthly_tokens: 1000000}
+  pro:  {daily_tokens: 500000, monthly_tokens: 10000000}
+  internal: {daily_tokens: 0, monthly_tokens: 0}
+
+# Same model_name twice = one group (fallback order, or shuffled with strategy: shuffle)
+model_list:
+  - model_name: default
+    provider: openai
+    model: gpt-4o-mini
+    api_base: https://api.openai.com/v1
+    api_key: os.environ/OPENAI_API_KEY
+    max_output_tokens: 1024
+
+  - model_name: default                     # backup for "default"
+    provider: azure
+    model: gpt-4o-mini                      # Azure deployment name
+    api_base: https://my-resource.openai.azure.com/openai/deployments/gpt-4o-mini
+    api_key: os.environ/AZURE_OPENAI_KEY
+    api_version: "2024-10-21"
+
+  - model_name: claude
+    provider: anthropic
+    model: claude-haiku-5-5
+    api_key: os.environ/ANTHROPIC_API_KEY
+
+  - model_name: local
+    provider: openai                        # any OpenAI-compatible server
+    model: llama3.1
+    api_base: http://localhost:11434/v1     # Ollama
+
+router:
+  retries: 1                                # per deployment, before the first token only
+  timeout: 120
+  cooldown_secs: 60                         # skip a failing deployment for this long
+  strategy: fallback                        # fallback | shuffle
+  fallbacks:                                # after a whole group fails, try these aliases
+    default: [claude]
+
+pricing:                                    # USD per 1M tokens (examples: check your provider's current prices)
+  gpt-4o-mini: {input: 0.15, output: 0.60}
+
+guardrails:
+  mask_pii: false                           # mask email, phone, PAN, Aadhaar, card numbers before sending
+  blocked_terms: []
+
+history:
+  max_messages: 20                          # chat history sent with each message
+  token_budget: 6000                        # ...and its token budget (history costs quota)
+  # system_prompt: "You are a helpful assistant."

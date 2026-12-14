@@ -1,10 +1,12 @@
-# LiteLLM Replica: a lightweight per-user token quota gateway
+# LiteLLM Replica (`quotagw`)
 
-A small, dependency-light alternative to the LiteLLM proxy for one specific job:
+A lightweight, LiteLLM-style LLM gateway built around one job that LiteLLM doesn't do out of the box:
 
-> **Users sign in → every LLM call is metered → once a user hits their daily token cap they are blocked → access comes back automatically the next day.**
+> **Users sign in → every LLM call is metered in tokens → users are blocked when they hit their daily or monthly limit → access comes back automatically when the next day or month starts.**
 
-It doesn't need LiteLLM, Postgres, Redis or Docker. It's about 400 lines of Python: FastAPI, httpx and SQLite.
+It's a chat UI and an OpenAI-compatible API in one small FastAPI app. Pick the storage with one URL: **SQLite, DuckDB or Postgres**, plus optional **Redis**.
+
+![tests](https://github.com/mahi80/Litellmreplica/actions/workflows/ci.yml/badge.svg)
 
 ---
 
@@ -12,169 +14,226 @@ It doesn't need LiteLLM, Postgres, Redis or Docker. It's about 400 lines of Pyth
 
 | Area | What you get |
 |---|---|
-| **Auth** | Sign-up and login with PBKDF2-SHA256 password hashing and a signed, HttpOnly session cookie (7 days) |
-| **Daily token quota** | Per-user cap, keyed by `(user, local date)`. Resets at midnight with no cron job |
-| **Per-user limits** | Default limit from env; override per user with `quota.set_limit("alice", 200_000)` |
-| **Race-safe** | Tokens are *reserved* before the call (SQLite `BEGIN IMMEDIATE`), so parallel tabs/requests can't overshoot |
-| **Smart capping** | `max_tokens` is shrunk to what the user has left today; the request is refused if fewer than 32 tokens remain |
-| **Accurate billing** | Charges the provider's real `usage.total_tokens` (streaming uses `stream_options.include_usage`) and falls back to an estimate |
-| **Disconnect-safe** | If the user closes the tab mid-stream, tokens already generated are still charged |
-| **Crash-safe** | Orphaned reservations expire after 10 min |
-| **Streaming chat UI** | Mobile-friendly page with a live usage bar (green, amber, red), a "limit reached, unlocks at 12:00 AM" banner and automatic unlock |
-| **Providers** | Any OpenAI-compatible `/chat/completions`: OpenAI, Azure OpenAI, Groq, Together, OpenRouter, vLLM, Ollama, LM Studio |
-
-## How it works
-
-```
-Browser ──login──► FastAPI (session cookie)
-   │
-   └─POST /api/chat──► QuotaLLM.stream()
-                         1. estimate prompt tokens
-                         2. out = min(max_tokens, remaining - prompt)
-                         3. quota.reserve(user, prompt+out)   ──► 429 if over cap
-                         4. stream from provider (httpx, SSE)
-                         5. quota.commit(rid, real_total_tokens)
-```
-
-**Reset logic:** usage rows are stored as `(user_id, '2026-12-14')`. A new day means a new row, so the counter starts at zero. The UI checks `/api/usage` every 60s and re-enables the input after midnight.
+| **Quotas** | **Daily + monthly** token limits, **plans** (free/pro/…), per-user overrides, `0` = unlimited |
+| **Reset** | Counters keyed by local date and month (`QUOTA_TZ`, default Asia/Kolkata), so nothing needs to run at midnight |
+| **No overshoot** | Tokens are *reserved* atomically before each call, so parallel tabs/scripts can't exceed the limit |
+| **Smart capping** | `max_tokens` is shrunk to what's left; refused if fewer than 32 tokens remain |
+| **Exact billing** | Charges the provider's real usage (`stream_options.include_usage` / Anthropic usage events); `tiktoken` for exact pre-counts if installed |
+| **$ cost** | Per-request cost from a configurable price table; month-to-date cost per user |
+| **Storage** | `sqlite:///` · `duckdb:///` · `postgresql://`, same code and the same SQL |
+| **Scaling** | `REDIS_URL` switches the counter to an atomic Redis + Lua counter shared by many instances; it's rebuilt from SQL after a Redis restart |
+| **Providers** | `openai` (any OpenAI-compatible API: OpenAI, Groq, Together, OpenRouter, vLLM, Ollama, LM Studio…), `azure`, `anthropic` (native Messages API) |
+| **Router** | Model aliases, **fallbacks**, **retries** with backoff, **cooldown** of failing deployments, `fallback` or `shuffle` load balancing, cross-alias fallbacks |
+| **OpenAI-compatible API** | `/v1/chat/completions` (stream and non-stream) + `/v1/models`, authenticated with **per-user API keys** (`sk-qgw-…`, stored hashed). Works with the OpenAI SDK |
+| **Quota headers** | `x-quota-remaining-tokens`, `x-quota-used-day`, `x-quota-reset`… on API responses; OpenAI-style error body on 429 |
+| **Guardrails** | PII masking (**email, phone, PAN, Aadhaar, card**) and blocked terms, applied before the provider sees the prompt |
+| **Chat UI** | Mobile-friendly streaming chat, **server-side conversation history** (trimmed to a token budget), model picker, usage bar, banner when blocked, automatic unlock |
+| **Admin** | Users table (plan, limits, admin, disable), "reset today", 14-day usage chart, per-model requests, tokens, cost, latency and errors |
+| **Security** | PBKDF2-SHA256 passwords, signed HttpOnly SameSite cookies, **login rate limit** (5 per 15 min), first user = admin, sign-up can be disabled |
+| **Ops** | Request log table, `/metrics` (Prometheus), `/healthz`, Dockerfile, docker-compose (single box or Postgres + Redis + 2 replicas), GitHub Actions CI |
 
 ## Quick start
 
 ```bash
 pip install -r requirements.txt
-
-export LLM_BASE_URL=https://api.openai.com/v1
-export LLM_API_KEY=sk-...
-export LLM_MODEL=gpt-4o-mini
-export DAILY_TOKEN_LIMIT=50000
+export LLM_API_KEY=sk-...                      # OpenAI by default
 export SECRET_KEY=$(python -c "import secrets;print(secrets.token_hex(32))")
-
-uvicorn app:app --reload   # open http://localhost:8000
+uvicorn app:app --reload                       # http://localhost:8000, first sign-up becomes admin
 ```
 
-### Configuration
+For more than one model, plans, fallbacks or pricing: `cp config.example.yaml config.yaml` and edit it.
+
+### Docker
+
+```bash
+docker compose up app                          # SQLite in ./data
+docker compose --profile scale up              # Postgres + Redis + 2 app replicas
+```
+
+## Choosing a backend
+
+| `DATABASE_URL` | Install | Best for | Concurrency |
+|---|---|---|---|
+| `sqlite:///app.db` (default) | built in | One server, small teams | Many threads + processes on one machine (WAL + `BEGIN IMMEDIATE`) |
+| `duckdb:///app.duckdb` | `pip install duckdb` | One server where you also want **fast analytics** on usage and request logs (SQL, Parquet export, BI tools) | **One process only** (DuckDB allows a single writer process); fine with one uvicorn worker |
+| `postgresql://…` | `pip install "psycopg[binary]"` | Production, several app instances | Many instances (per-user `pg_advisory_xact_lock`) |
+| + `REDIS_URL=redis://…` | `pip install redis` | High traffic, several instances | Quota checks become one atomic Lua call; SQL keeps the history |
+
+DuckDB analytics example:
+
+```python
+import duckdb
+con = duckdb.connect("app.duckdb", read_only=True)   # stop the app first, or copy the file
+con.sql("SELECT model, SUM(total_tokens), SUM(cost_usd) FROM request_logs GROUP BY 1").show()
+con.sql("COPY request_logs TO 'logs.parquet'")
+```
+
+## Configuration
+
+Everything works from env vars alone. `config.yaml` adds plans, more than one model and pricing. See **[config.example.yaml](config.example.yaml)**.
 
 | Env var | Default | Notes |
 |---|---|---|
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible base URL |
-| `LLM_API_KEY` | – | Provider key (stays server-side) |
-| `LLM_MODEL` | `gpt-4o-mini` | Model / deployment name |
-| `LLM_MAX_OUTPUT` | `1024` | Max output tokens per reply |
-| `AZURE_API_VERSION` | – | Set this to switch to Azure auth (`api-key` header) |
-| `DAILY_TOKEN_LIMIT` | `50000` | Default per-user daily cap |
-| `QUOTA_TZ` | `Asia/Kolkata` | Timezone that defines "a day" |
-| `SECRET_KEY` | `change-me` | **Must** change in production |
-| `DB_PATH` | `app.db` | SQLite file |
+| `DATABASE_URL` | `sqlite:///app.db` | See the backend table |
+| `REDIS_URL` | – | Optional shared counter |
+| `SECRET_KEY` | `change-me` | **Change it.** Signs session cookies |
+| `CONFIG_PATH` | `config.yaml` | Optional YAML config |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI / – / `gpt-4o-mini` | Single-model setup without YAML |
+| `LLM_PROVIDER` | `openai` | `openai`, `azure` or `anthropic` |
+| `AZURE_API_VERSION` | – | Setting it switches to Azure auth |
+| `DAILY_TOKEN_LIMIT` / `MONTHLY_TOKEN_LIMIT` | `50000` / `0` | Default plan without YAML (`0` = unlimited) |
+| `QUOTA_TZ` | `Asia/Kolkata` | When a day or month rolls over |
+| `ALLOW_SIGNUP` | `true` | Set `false` for invite-only |
+| `ADMIN_USERS` | – | Comma-separated usernames that become admins on sign-up |
+| `METRICS_TOKEN` | – | Require `Authorization: Bearer …` on `/metrics` |
+| `COOKIE_SECURE` | `0` | Set `1` behind HTTPS |
 
-**Provider examples**
+## Using the API
 
-```bash
-# Azure OpenAI
-LLM_BASE_URL=https://<resource>.openai.azure.com/openai/deployments/<deployment>
-AZURE_API_VERSION=2024-10-21
-# Ollama
-LLM_BASE_URL=http://localhost:11434/v1  LLM_MODEL=llama3.1
-# Groq
-LLM_BASE_URL=https://api.groq.com/openai/v1
-```
-
-## API
-
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/signup` | form: `username`, `password` |
-| `POST` | `/login` | form: `username`, `password` |
-| `GET` | `/logout` | Clears session |
-| `GET` | `/api/usage` | `{used, reserved, limit, remaining, resets_at}` |
-| `POST` | `/api/chat` | JSON `{messages:[...]}` streams text/plain. **429** when the quota is exhausted: `{error:"quota_exceeded", used, limit, resets_at}` |
-
-### Use the adapter without the UI
+Create a key under **Account & API keys**, then:
 
 ```python
-from quota import TokenQuota, QuotaExceeded
-from adapter import QuotaLLM
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="sk-qgw-...")
+r = client.chat.completions.create(model="default", messages=[{"role": "user", "content": "hi"}])
+```
 
-quota = TokenQuota("app.db", default_limit=20_000)
-llm = QuotaLLM(quota, base_url="https://api.openai.com/v1", api_key="sk-...", model="gpt-4o-mini")
+When over quota:
 
+```json
+HTTP 429
+{"error": {"message": "Daily token limit reached (50012/50000). Resets at 2026-12-15T00:00:00+05:30.",
+           "type": "daily_token_limit_exceeded", "code": "daily_token_limit_exceeded",
+           "scope": "daily", "used": 50012, "limit": 50000, "resets_at": "2026-12-15T00:00:00+05:30"}}
+```
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `POST` | `/v1/chat/completions` | key or session | OpenAI-compatible, `stream` + `stream_options.include_usage` |
+| `GET` | `/v1/models` | key or session | Model aliases |
+| `GET` | `/api/usage` | key or session | Day and month used, limits, remaining, reset time, cost |
+| `POST` | `/api/chat` | session | UI chat: `{message, conversation_id?, model?}` → text stream, `X-Conversation-Id` header |
+| `GET/DELETE` | `/api/conversations[/{id}]` | session | Saved chats |
+| `GET` | `/admin`, `/account` | session | HTML pages |
+| `GET` | `/metrics`, `/healthz` | optional token | Prometheus / health |
+
+### Use the gateway from Python (no HTTP)
+
+```python
+from quotagw.config import load_settings
+from quotagw.gateway import Gateway, QuotaExceeded
+
+gw = Gateway(load_settings())
 try:
-    text, usage = await llm.chat("alice", [{"role": "user", "content": "Hi"}])
+    result = await gw.chat("alice", [{"role": "user", "content": "Hi"}], model="default")
+    print(result.text, result.total_tokens, result.cost_usd)
 except QuotaExceeded as e:
-    print(f"Blocked until {e.resets_at}")
+    print(f"{e.scope} limit hit, resets {e.resets_at}")
+```
+
+## How a request flows
+
+```
+request ─► auth (cookie or API key) ─► guardrails (PII mask / blocked terms)
+        ─► count prompt tokens ─► max_tokens = min(requested, model cap, remaining - prompt)
+        ─► reserve(prompt + max_tokens)        (SQL transaction or Redis Lua: atomic)
+              └─ over the day or month limit → 429 with resets_at
+        ─► router: deployment 1 → retry → deployment 2 → fallback alias …  (cooldown on failure)
+        ─► stream tokens to the client
+        ─► settle: swap the reservation for real usage, add $ cost, write request log
+              (runs even if the client disconnects mid-stream)
 ```
 
 ## Tests
 
 ```bash
-pip install pytest
-PYTHONPATH=. pytest -q tests          # quota logic: reserve, block, release, daily reset, per-user limit
-uvicorn tests.mock_llm:app --port 9001  # fake OpenAI-compatible server for manual end-to-end runs
+pip install -r requirements-dev.txt
+pytest -q tests        # 26 tests: SQLite, DuckDB, SQLite+Redis, gateway, router, guardrails, web/API
+TEST_POSTGRES_URL=postgresql://… TEST_REDIS_URL=redis://… pytest -q tests   # also real Postgres/Redis
 ```
+
+The upstream LLM is mocked with `httpx.MockTransport`, so no API keys are needed. CI runs the suite against real Postgres 16 and Redis 7.
 
 ---
 
 ## Comparison with LiteLLM
 
-[LiteLLM](https://github.com/BerriAI/litellm) is a full AI gateway: an SDK plus a proxy for 100+ providers, with virtual keys, budgets, rate limits, spend tracking, fallbacks, guardrails and an admin UI, backed by Postgres and Redis. This project does **one slice** of that and keeps it small enough to read in one sitting.
+[LiteLLM](https://github.com/BerriAI/litellm) is a full AI gateway (SDK + proxy, 100+ providers, Postgres + Redis, admin UI). `quotagw` reproduces the parts most chatbot builders need, adds token-based end-user quotas, and stays small enough to read in an afternoon.
 
-| Feature | LiteLLM (proxy) | This project |
+| Feature | LiteLLM (proxy) | quotagw |
 |---|---|---|
-| Providers | 100+ native (Bedrock, Vertex, Anthropic, Azure…) | OpenAI-compatible endpoints only |
-| End-user sign-in + chat UI | ✗ (it issues API keys; you build the app) | ✓ built in |
-| Limit unit | Mainly **$ budgets** + TPM/RPM rate limits | **Tokens per day**, which is easier to explain to end users |
-| Budget reset | ✓ `budget_duration` (daily, monthly…) | ✓ daily, local-timezone midnight |
-| Per-user / per-key limits | ✓ keys, users, teams, orgs, tags, models | ✓ per user only |
+| Providers | 100+ native (Bedrock, Vertex, Gemini, Cohere…) | OpenAI-compatible, Azure, Anthropic native |
+| OpenAI-compatible endpoint | ✓ | ✓ `/v1/chat/completions`, `/v1/models` |
+| Virtual / API keys | ✓ rich (expiry, model allowlists, metadata) | ✓ per-user, hashed, revocable |
+| End-user sign-in + chat UI | ✗ (you build the app) | ✓ built in |
+| Limit unit | Mainly **$ budgets** + TPM/RPM | **Tokens per day + per month** |
+| Budget reset | ✓ `budget_duration` | ✓ local-timezone day and month |
+| Plans / tiers | ✓ budget tiers | ✓ plans + per-user overrides |
+| Limits apply to | Key, user, team, org, tag, model | User |
 | Pre-call reservation (no overshoot under concurrency) | Tracks spend after the call | ✓ reserve, then reconcile |
 | Auto-shrink `max_tokens` to remaining | ✗ | ✓ |
-| Cost ($) tracking / model price map | ✓ | ✗ (tokens only) |
-| Virtual API keys for apps | ✓ | ✗ (cookie sessions) |
-| Teams / orgs / RBAC / SSO | ✓ (some features Enterprise-only) | ✗ |
-| Fallbacks, retries, load balancing | ✓ | ✗ |
+| $ cost tracking | ✓ built-in price map | ✓ your price table |
+| Fallbacks / retries / cooldowns | ✓ | ✓ |
+| Load balancing | ✓ many strategies (latency, usage, cost) | ✓ fallback order or shuffle |
 | Caching (incl. semantic) | ✓ | ✗ |
-| Guardrails / PII masking | ✓ | ✗ |
-| Observability (Langfuse, OTel, Prometheus) | ✓ | ✗ (add your own logging) |
-| Admin UI | ✓ | ✗ (only the user chat UI) |
-| Embeddings, images, audio | ✓ | ✗ (chat only) |
-| Multi-instance scaling | ✓ Postgres + Redis | ✗ single process (SQLite) |
-| Infra needed | Proxy + Postgres (+ Redis) | One Python process |
-| Codebase size | Very large | About 400 LOC |
+| Guardrails | ✓ many integrations | ✓ PII masking (India-focused) + blocked terms |
+| Observability | ✓ Langfuse, OTel, Datadog, Prometheus… | ✓ request log table + Prometheus `/metrics` |
+| Admin UI | ✓ full | ✓ users, limits, usage, models |
+| Teams / orgs / RBAC / SSO | ✓ (some Enterprise-only) | ✗ (admin and user roles only) |
+| Embeddings, images, audio, tools passthrough | ✓ | ✗ (chat text only) |
+| Storage | Postgres (+ Redis) | SQLite, DuckDB or Postgres (+ Redis) |
+| Smallest deployment | Proxy + Postgres | One Python process + a SQLite file |
+| Code size | Very large | About 1,700 lines |
 
-**Choose LiteLLM** when you need many providers, $ cost control across teams, fallbacks, or enterprise governance.
-**Choose this** when you're building an end-user chatbot that needs "X tokens per user per day" with no extra infrastructure, or you want code you can fully audit and change.
+**Choose LiteLLM** for many providers, enterprise governance (teams, SSO), caching, or a $-budget-first setup.
+**Choose quotagw** for an end-user chatbot or internal tool that needs "N tokens per user per day/month" with minimal infrastructure and code you can fully audit.
 
 ---
 
 ## Limitations
 
-- **Single instance only.** SQLite plus an in-process lock. Running several workers or replicas needs a Redis or Postgres backend (see roadmap).
-- **Estimated pre-check.** The prompt is estimated at about 4 chars per token before the call. The final charge uses the provider's real count, but a reservation can be slightly off. Use `tiktoken` for exactness.
-- **Small overshoot possible.** If a provider ignores `max_tokens` or omits `usage`, the final count can go a little past the cap. That day ends as soon as the cap is crossed.
-- **Charged to the start day.** A request that starts at 23:59 is billed to that day.
-- **History costs tokens.** The full chat history (last 20 messages) is resent every turn, so long chats drain the quota faster. Summarise or trim history if needed.
-- **Basic auth.** No email verification, password reset, rate limiting on login, CSRF tokens, OAuth or SSO. Put it behind HTTPS and add these before going public.
-- **No admin panel.** Limits are changed in code or SQL.
-- **Chat completions only.** No tools/function-calling passthrough in the UI, no embeddings, images or audio.
-- **Tokens, not money.** Different models cost different amounts; a token cap doesn't map 1:1 to spend.
-- **Chat history isn't stored server-side.** It lives in the browser tab.
+| Limitation | Detail / workaround |
+|---|---|
+| Chat completions only | No embeddings, images, audio, Responses API, or tool/function-calling passthrough |
+| Text content only | Multimodal message parts are counted by their text only |
+| DuckDB is single-process | Use one uvicorn worker, or Postgres for more |
+| Pre-count is an estimate without `tiktoken` | Final billing always uses the provider's real usage when sent |
+| Small overshoot possible | Only if a provider ignores `max_tokens` or sends no usage; the user is then blocked for the rest of the day |
+| Charged to the start day | A request at 23:59 counts for that day |
+| Mid-stream failover isn't possible | Retries and fallbacks only happen before the first token |
+| In-memory login limiter and cooldowns | Per process; not shared across instances |
+| Basic account management | No email verification, password reset UI, OAuth/SSO or 2FA |
+| Tokens ≠ money across models | Use pricing + month cost for $ visibility; limits are in tokens |
+| Postgres / real Redis | Tested in CI (Postgres 16, Redis 7); locally the suite uses SQLite, DuckDB and fakeredis |
+| Prices are yours to maintain | No built-in price map |
 
 ## Roadmap
 
-- [ ] Redis backend (`INCRBY` + key TTL to midnight) for multi-instance deployments
-- [ ] `tiktoken` / provider tokenizers for exact pre-counts
-- [ ] Admin page: users, limits, usage history chart
-- [ ] Plans/tiers (free, pro) and monthly quotas alongside daily ones
-- [ ] $ cost tracking per model
-- [ ] Provider fallbacks and retries
-- [ ] OAuth / SSO login, API keys for programmatic access
-- [ ] Server-side conversation storage
+- [ ] $-based limits alongside token limits
+- [ ] Response caching (exact and semantic)
+- [ ] Tool/function-calling and multimodal passthrough
+- [ ] Gemini and Bedrock native adapters
+- [ ] OAuth / SSO login, password reset
+- [ ] Teams with shared budgets
+- [ ] Redis-backed login limiter and cooldowns
+- [ ] OpenTelemetry / Langfuse callbacks
 
 ## Project layout
 
 ```
-quota.py         TokenQuota: SQLite ledger, reserve/commit/release, daily reset
-adapter.py       QuotaLLM: OpenAI-compatible client (chat + streaming) wrapped in the quota
-app.py           FastAPI app: auth, /api/chat, /api/usage, chat UI
-tests/           pytest suite + mock OpenAI-compatible server
+app.py                  uvicorn entry point
+quotagw/
+  config.py             config.yaml + env (os.environ/NAME secrets)
+  store/sql.py          SQLite / DuckDB / Postgres store (users, keys, usage, logs, chats)
+  quota.py              daily+monthly quotas, plans, SQL or Redis-Lua counter
+  providers.py          OpenAI / Azure / Anthropic adapters + router (fallback, retry, cooldown)
+  gateway.py            guardrails → reserve → route → settle → cost → log
+  guardrails.py         PII masking, blocked terms
+  tokens.py, pricing.py tiktoken-or-estimate, $ cost
+  auth.py               passwords, sessions, API keys, login limiter
+  web.py, templates.py  FastAPI routes + HTML
+tests/                  pytest suite + mock OpenAI server
+config.example.yaml, Dockerfile, docker-compose.yml, .github/workflows/ci.yml
 ```
 
 ## License

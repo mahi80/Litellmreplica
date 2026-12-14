@@ -1,0 +1,7 @@
+-r requirements.txt
+duckdb
+redis
+fakeredis[lua]
+psycopg[binary]
+tiktoken
+pytest
