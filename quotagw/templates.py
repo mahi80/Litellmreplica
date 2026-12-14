@@ -24,8 +24,13 @@ def page(title: str, body: str, user: dict | None = None) -> str:
             f'<title>{e(title)}</title><style>{CSS}</style></head><body><div class="wrap">{nav}{body}</div></body></html>')
 
 
-def login(msg: str = "", allow_signup: bool = True) -> str:
+def login(msg: str = "", allow_signup: bool = True, sso: list | None = None) -> str:
     signup = '<button class="sec" formaction="/signup">Create account</button>' if allow_signup else ""
+    sso_html = "".join(f'<a href="/auth/sso/{e(n)}" style="display:block;text-align:center;padding:9px;border:1px solid #ccc;'
+                       f'border-radius:8px;text-decoration:none;color:#222;margin-top:8px">Continue with {e(label)}</a>'
+                       for n, label in (sso or []))
+    if sso_html:
+        sso_html = f'<div class="muted" style="text-align:center;margin:12px 0 0">or</div>{sso_html}' 
     return page("Sign in", f"""
 <div class="card" style="max-width:380px;margin:12vh auto">
  <h2 style="margin-top:0">Sign in</h2><p class="err">{e(msg)}</p>
@@ -33,7 +38,7 @@ def login(msg: str = "", allow_signup: bool = True) -> str:
   <input name="username" placeholder="Username" required autocomplete="username">
   <input name="password" type="password" placeholder="Password" required minlength="8" autocomplete="current-password">
   <button>Sign in</button>{signup}
- </form></div>""")
+ </form>{sso_html}</div>""")
 
 
 def chat(user: dict) -> str:
@@ -50,7 +55,10 @@ CHAT_BODY = """
 <div class="row"><select id="conv"><option value="">+ New chat</option></select>
  <select id="model" style="flex:0 0 38%"></select><button class="sec" id="del" title="Delete chat">🗑</button></div>
 <div id="banner"></div><div id="log"></div>
-<form id="f"><textarea id="q" rows="2" placeholder="Ask something…"></textarea><button id="send">Send</button></form>
+<div id="att" class="muted" style="display:none;margin:4px 0"></div>
+<form id="f"><label class="sec" style="padding:8px 10px;border-radius:8px;background:#eee;cursor:pointer" title="Attach image">📎
+<input type="file" id="img" accept="image/*" style="display:none"></label>
+<textarea id="q" rows="2" placeholder="Ask something…"></textarea><button id="send">Send</button></form>
 <script>
 const $=id=>document.getElementById(id);let busy=false;
 const fmt=n=>n==null?'∞':Number(n).toLocaleString();
@@ -58,10 +66,12 @@ function lock(on,msg){$('banner').style.display=on?'block':'none';if(msg)$('bann
 async function refresh(){const r=await fetch('/api/usage');if(r.status===401)return location.reload();const u=await r.json();
  const dl=u.limit?`${fmt(u.used)} / ${fmt(u.limit)} today`:`${fmt(u.used)} today (no daily cap)`;
  const ml=u.limit_month?` · ${fmt(u.used_month)} / ${fmt(u.limit_month)} this month`:'';
- $('ut').textContent=`${dl}${ml} · plan ${u.plan} · $${u.cost_month_usd.toFixed(4)} this month`;
+ const tl=u.team?` · team ${u.team.name}: ${fmt(u.team.used)}${u.team.limit?' / '+fmt(u.team.limit):''} today`:'';
+ $('ut').textContent=`${dl}${ml}${tl} · plan ${u.plan} · $${u.cost_month_usd.toFixed(4)} this month`;
  const p=u.limit?Math.min(100,100*(u.used+u.reserved)/u.limit):(u.limit_month?Math.min(100,100*(u.used_month+u.reserved)/u.limit_month):0);
  $('fill').style.width=p+'%';$('fill').style.background=p>90?'#d33':p>70?'#e90':'#2a7';
- if(u.remaining!==null&&u.remaining<32)lock(true,`${u.blocked_by==='monthly'?'Monthly':'Daily'} token limit reached. Chat unlocks ${new Date(u.resets_at).toLocaleString()}.`);
+ const lbl={daily:'Daily',monthly:'Monthly',team_daily:'Team daily',team_monthly:'Team monthly'}[u.blocked_by]||'Token';
+ if(u.remaining!==null&&u.remaining<32)lock(true,`${lbl} token limit reached. Chat unlocks ${new Date(u.resets_at).toLocaleString()}.`);
  else if(!busy)lock(false);}
 function add(cls,t){const d=document.createElement('div');d.className=cls;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9;return d;}
 async function loadConvs(sel){const cs=await (await fetch('/api/conversations')).json();
@@ -70,11 +80,16 @@ async function loadConvs(sel){const cs=await (await fetch('/api/conversations'))
 $('conv').onchange=async()=>{$('log').innerHTML='';const id=$('conv').value;if(!id)return;
  const ms=await (await fetch('/api/conversations/'+id)).json();ms.forEach(m=>add(m.role==='user'?'u':'a',m.content));};
 $('del').onclick=async()=>{const id=$('conv').value;if(!id)return;await fetch('/api/conversations/'+id,{method:'DELETE'});$('log').innerHTML='';loadConvs();};
+let img=null;
+$('img').onchange=()=>{const f=$('img').files[0];if(!f)return;if(f.size>6e6){alert('Image must be under 6 MB');return;}
+ const rd=new FileReader();rd.onload=()=>{img=rd.result;$('att').style.display='block';$('att').textContent='📎 '+f.name+' (click to remove)';};rd.readAsDataURL(f);};
+$('att').onclick=()=>{img=null;$('img').value='';$('att').style.display='none';};
 $('q').onkeydown=ev=>{if(ev.key==='Enter'&&!ev.shiftKey){ev.preventDefault();$('f').requestSubmit();}};
-$('f').onsubmit=async ev=>{ev.preventDefault();const q=$('q').value.trim();if(!q||busy)return;busy=true;$('q').value='';
- add('u',q);const d=add('a','…');
+$('f').onsubmit=async ev=>{ev.preventDefault();const q=$('q').value.trim();if((!q&&!img)||busy)return;busy=true;$('q').value='';
+ const sendImg=img;img=null;$('img').value='';$('att').style.display='none';
+ add('u',(q||'')+(sendImg?' [image]':''));const d=add('a','…');
  try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({message:q,conversation_id:$('conv').value||null,model:$('model').value})});
+   body:JSON.stringify({message:q,image:sendImg,conversation_id:$('conv').value||null,model:$('model').value})});
   if(!r.ok){const j=await r.json().catch(()=>({message:'Error '+r.status}));d.remove();
    if(r.status===429)lock(true,j.message);else add('a','⚠ '+(j.message||j.detail||r.status));return;}
   const cid=r.headers.get('X-Conversation-Id');if(cid&&$('conv').value!==cid)await loadConvs(cid);
@@ -99,9 +114,12 @@ def account(user: dict, usage: dict, keys: list[dict], new_key: str | None, base
     shown = (f'<div class="card" style="border-color:#2a7"><b>New key, copy it now (shown only once):</b><br>'
              f'<code>{e(new_key)}</code></div>') if new_key else ""
     lim = lambda v: f"{v:,}" if v else "unlimited"  # noqa: E731
+    tm = usage.get("team")
+    team_line = (f"Team <b>{e(tm['name'])}</b> (shared): today {tm['used']:,} / {lim(tm['limit'])} · month "
+                 f"{tm['used_month']:,} / {lim(tm['limit_month'])}<br>") if tm else ""
     return page("Account", f"""
 <h2>Account</h2>
-<div class="card">Plan <b>{e(usage['plan'])}</b> · today {usage['used']:,} / {lim(usage['limit'])}
+<div class="card">{team_line}Plan <b>{e(usage['plan'])}</b> · today {usage['used']:,} / {lim(usage['limit'])}
  · this month {usage['used_month']:,} / {lim(usage['limit_month'])} · cost this month ${usage['cost_month_usd']:.4f}</div>
 {shown}
 <div class="card"><h3 style="margin-top:0">API keys</h3>
@@ -115,22 +133,27 @@ client.chat.completions.create(model="default", messages=[{{"role": "user", "con
 """, user)
 
 
-def admin(user, users, today_usage, month_usage, plans, daily, models, day) -> str:
+def admin(user, users, today_usage, month_usage, plans, daily, models, day, teams=(), cache_stats=(0, 0),
+          cache_on=False) -> str:
+    team_opts = lambda cur: '<option value="">—</option>' + "".join(  # noqa: E731
+        f'<option {"selected" if tm["name"] == cur else ""}>{e(tm["name"])}</option>' for tm in teams)
     plan_opts = lambda cur: "".join(f'<option {"selected" if p == cur else ""}>{e(p)}</option>' for p in plans)  # noqa: E731
     v = lambda x: "" if x is None else str(x)  # noqa: E731
     urows = ""
-    for u in users:
-        n = e(u["username"])
+    for i, u in enumerate(users):
+        n, fid = e(u["username"]), f"uf{i}"  # inputs point at their form via form="..." (a <form> can't wrap a <tr>)
         td = today_usage.get(u["username"], (0, 0, 0.0))
         tm = month_usage.get(u["username"], (0, 0.0))
-        urows += f"""<tr><form method="post" action="/admin/users/{n}">
-<td><b>{n}</b></td><td><select name="plan">{plan_opts(u['plan'])}</select></td>
-<td><input name="daily_limit" value="{v(u['daily_limit'])}" placeholder="plan" size="8"></td>
-<td><input name="monthly_limit" value="{v(u['monthly_limit'])}" placeholder="plan" size="9"></td>
+        sso = '<br><span class=muted>' + e(u['auth']) + '</span>' if (u.get('auth') or '').startswith('sso') else ''
+        urows += f"""<tr><td><b>{n}</b>{sso}<form id="{fid}" method="post" action="/admin/users/{n}"></form></td>
+<td><select form="{fid}" name="plan">{plan_opts(u['plan'])}</select></td>
+<td><select form="{fid}" name="team">{team_opts(u.get('team'))}</select></td>
+<td><input form="{fid}" name="daily_limit" value="{v(u['daily_limit'])}" placeholder="plan" size="8"></td>
+<td><input form="{fid}" name="monthly_limit" value="{v(u['monthly_limit'])}" placeholder="plan" size="9"></td>
 <td>{td[0]:,}<br><span class=muted>{td[1]} req</span></td><td>{tm[0]:,}<br><span class=muted>${tm[1]:.4f}</span></td>
-<td><input type="checkbox" name="is_admin" {"checked" if u['is_admin'] else ""}></td>
-<td><input type="checkbox" name="disabled" {"checked" if u['disabled'] else ""}></td>
-<td><button>Save</button></td></form>
+<td><input form="{fid}" type="checkbox" name="is_admin" {"checked" if u['is_admin'] else ""}></td>
+<td><input form="{fid}" type="checkbox" name="disabled" {"checked" if u['disabled'] else ""}></td>
+<td><button form="{fid}">Save</button></td>
 <td><form method="post" action="/admin/users/{n}/reset"><button class="sec">Reset today</button></form></td></tr>"""
     peak = max([d[1] for d in daily] + [1])
     bars = "".join(
@@ -139,14 +162,36 @@ def admin(user, users, today_usage, month_usage, plans, daily, models, day) -> s
         f'<div class="muted" style="font-size:10px">{d[0][5:]}</div></div>' for d in daily) or '<p class="muted">No usage yet</p>'
     mrows = "".join(f"<tr><td>{e(m[0] or '')}</td><td>{m[1]}</td><td>{m[2]:,}</td><td>${m[3]:.4f}</td><td>{m[4]:.0f} ms</td><td>{m[5]}</td></tr>"
                     for m in models)
+    trows = ""
+    for i, tm in enumerate(teams):
+        n, fid = e(tm["name"]), f"tf{i}"
+        td = today_usage.get("team:" + tm["name"], (0, 0, 0.0))
+        tmm = month_usage.get("team:" + tm["name"], (0, 0.0))
+        trows += f"""<tr><td><b>{n}</b><form id="{fid}" method="post" action="/admin/teams/{n}"></form></td><td>{tm['members']}</td>
+<td><input form="{fid}" name="daily_limit" value="{v(tm['daily_limit'])}" placeholder="∞" size="9"></td>
+<td><input form="{fid}" name="monthly_limit" value="{v(tm['monthly_limit'])}" placeholder="∞" size="10"></td>
+<td>{td[0]:,}</td><td>{tmm[0]:,}<br><span class=muted>${tmm[1]:.4f}</span></td><td><button form="{fid}">Save</button></td>
+<td><form method="post" action="/admin/teams/{n}/reset"><button class="sec">Reset today</button></form></td>
+<td><form method="post" action="/admin/teams/{n}/delete"><button class="red">Delete</button></form></td></tr>"""
     plan_txt = " · ".join(f"<b>{e(p)}</b>: {c.get('daily_tokens') or '∞'}/day, {c.get('monthly_tokens') or '∞'}/month"
                           for p, c in plans.items())
     return page("Admin", f"""
 <h2>Admin</h2><p class="muted">Today: {e(day)} · Plans: {plan_txt}. Leave a limit blank to use the plan's; 0 = unlimited.</p>
 <div class="card"><h3 style="margin-top:0">Tokens per day (last 14 days)</h3><div style="display:flex;gap:4px;height:150px;align-items:flex-end">{bars}</div></div>
 <div class="card" style="overflow-x:auto"><h3 style="margin-top:0">Users</h3><table>
-<tr><th>User</th><th>Plan</th><th>Daily limit</th><th>Monthly limit</th><th>Today</th><th>Month</th><th>Admin</th><th>Disabled</th><th></th><th></th></tr>
+<tr><th>User</th><th>Plan</th><th>Team</th><th>Daily limit</th><th>Monthly limit</th><th>Today</th><th>Month</th><th>Admin</th><th>Disabled</th><th></th><th></th></tr>
 {urows}</table></div>
+<div class="card" style="overflow-x:auto"><h3 style="margin-top:0">Teams (shared budgets)</h3>
+<p class="muted">A team member must fit both their own limit and the team's. Blank = unlimited.</p><table>
+<tr><th>Team</th><th>Members</th><th>Daily limit</th><th>Monthly limit</th><th>Today</th><th>Month</th><th></th><th></th><th></th></tr>
+{trows}</table>
+<form method="post" action="/admin/teams" style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+<input name="name" placeholder="New team name" required><input name="daily_limit" placeholder="Daily limit" size="10">
+<input name="monthly_limit" placeholder="Monthly limit" size="11"><button>Create team</button></form></div>
+<div class="card"><h3 style="margin-top:0">Response cache</h3>
+<p>{'<span class=ok>On</span>' if cache_on else '<span class=muted>Off (enable under cache: in config.yaml)</span>'} ·
+{cache_stats[0]:,} entries · {cache_stats[1]:,} hits</p>
+<form method="post" action="/admin/cache/clear"><button class="sec">Clear cache</button></form></div>
 <div class="card" style="overflow-x:auto"><h3 style="margin-top:0">Models (last 14 days)</h3><table>
 <tr><th>Model</th><th>Requests</th><th>Tokens</th><th>Cost</th><th>Avg latency</th><th>Errors/blocked</th></tr>{mrows}</table></div>
 """, user)

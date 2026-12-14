@@ -4,4 +4,5 @@ redis
 fakeredis[lua]
 psycopg[binary]
 tiktoken
+boto3
 pytest

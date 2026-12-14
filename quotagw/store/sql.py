@@ -36,8 +36,21 @@ SCHEMA = [
         id TEXT PRIMARY KEY, username TEXT, title TEXT, created_at DOUBLE PRECISION)""",
     """CREATE TABLE IF NOT EXISTS messages(
         id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT, content TEXT, ts DOUBLE PRECISION)""",
+    """CREATE TABLE IF NOT EXISTS teams(
+        name TEXT PRIMARY KEY, daily_limit BIGINT, monthly_limit BIGINT, created_at DOUBLE PRECISION)""",
+    """CREATE TABLE IF NOT EXISTS response_cache(
+        key TEXT PRIMARY KEY, model TEXT, response TEXT, prompt_tokens BIGINT, completion_tokens BIGINT,
+        embedding TEXT, created DOUBLE PRECISION, hits BIGINT DEFAULT 0)""",
 ]
-USER_FIELDS = ("username", "salt", "pw_hash", "plan", "daily_limit", "monthly_limit", "is_admin", "disabled", "created_at")
+# v0.2 -> v0.3 column upgrades (each tried on its own; "already exists" errors are ignored)
+MIGRATIONS = [
+    "ALTER TABLE users ADD COLUMN team TEXT",
+    "ALTER TABLE users ADD COLUMN auth TEXT",
+    "ALTER TABLE reservations ADD COLUMN team TEXT",
+]
+USER_FIELDS = ("username", "salt", "pw_hash", "plan", "daily_limit", "monthly_limit", "is_admin", "disabled",
+               "created_at", "team", "auth")
+TEAM_PREFIX = "team:"  # team usage rows live in token_usage under "team:<name>" (usernames can't contain ':')
 
 
 class _Ex:
@@ -96,6 +109,12 @@ class SQLStore:
         with self.tx() as t:
             for stmt in SCHEMA:
                 t.x(stmt)
+        for stmt in MIGRATIONS:
+            try:
+                with self.tx() as t:
+                    t.x(stmt)
+            except Exception:
+                pass  # column already exists
 
     # ------------------------------------------------------------------ plumbing
     def _pg_conn(self):
@@ -143,12 +162,12 @@ class SQLStore:
                 raise
 
     # ------------------------------------------------------------------ users
-    def create_user(self, username, salt, pw_hash, plan, is_admin=False):
+    def create_user(self, username, salt, pw_hash, plan, is_admin=False, team=None, auth="password"):
         with self.tx() as t:
             if t.x("SELECT 1 FROM users WHERE username=?", (username,)).one():
                 raise ValueError("username taken")
-            t.x("INSERT INTO users(username,salt,pw_hash,plan,is_admin,disabled,created_at) VALUES(?,?,?,?,?,0,?)",
-                (username, salt, pw_hash, plan, int(is_admin), time.time()))
+            t.x("INSERT INTO users(username,salt,pw_hash,plan,is_admin,disabled,created_at,team,auth) VALUES(?,?,?,?,?,0,?,?,?)",
+                (username, salt, pw_hash, plan, int(is_admin), time.time(), team, auth))
 
     def count_users(self) -> int:
         with self.tx() as t:
@@ -165,13 +184,43 @@ class SQLStore:
         return [dict(zip(USER_FIELDS, r)) for r in rows]
 
     def update_user(self, username, **fields):
-        allowed = {"plan", "daily_limit", "monthly_limit", "is_admin", "disabled", "salt", "pw_hash"}
+        allowed = {"plan", "daily_limit", "monthly_limit", "is_admin", "disabled", "salt", "pw_hash", "team"}
         fields = {k: v for k, v in fields.items() if k in allowed}
         if not fields:
             return
         sets = ",".join(f"{k}=?" for k in fields)
         with self.tx() as t:
             t.x(f"UPDATE users SET {sets} WHERE username=?", (*fields.values(), username))
+
+    # ------------------------------------------------------------------ teams
+    def create_team(self, name, daily_limit=None, monthly_limit=None):
+        with self.tx() as t:
+            if t.x("SELECT 1 FROM teams WHERE name=?", (name,)).one():
+                raise ValueError("team exists")
+            t.x("INSERT INTO teams VALUES(?,?,?,?)", (name, daily_limit, monthly_limit, time.time()))
+
+    def get_team(self, name):
+        if not name:
+            return None
+        with self.tx() as t:
+            r = t.x("SELECT name, daily_limit, monthly_limit, created_at FROM teams WHERE name=?", (name,)).one()
+        return dict(zip(("name", "daily_limit", "monthly_limit", "created_at"), r)) if r else None
+
+    def list_teams(self):
+        with self.tx() as t:
+            rows = t.x("""SELECT t.name, t.daily_limit, t.monthly_limit, t.created_at, COUNT(u.username)
+                          FROM teams t LEFT JOIN users u ON u.team=t.name
+                          GROUP BY t.name, t.daily_limit, t.monthly_limit, t.created_at ORDER BY t.name""").all()
+        return [dict(zip(("name", "daily_limit", "monthly_limit", "created_at", "members"), r)) for r in rows]
+
+    def update_team(self, name, daily_limit, monthly_limit):
+        with self.tx() as t:
+            t.x("UPDATE teams SET daily_limit=?, monthly_limit=? WHERE name=?", (daily_limit, monthly_limit, name))
+
+    def delete_team(self, name):
+        with self.tx() as t:
+            t.x("UPDATE users SET team=NULL WHERE team=?", (name,))
+            t.x("DELETE FROM teams WHERE name=?", (name,))
 
     # ------------------------------------------------------------------ api keys
     def add_api_key(self, key_hash, prefix, username, name):
@@ -194,55 +243,72 @@ class SQLStore:
             t.x("UPDATE api_keys SET revoked=1 WHERE prefix=? AND username=?", (prefix, username))
 
     # ------------------------------------------------------------------ quota ledger
-    def _counts(self, t, username, day, month, stale_before):
-        used_d = int(t.x("SELECT used FROM token_usage WHERE username=? AND day=?", (username, day)).scalar())
+    # principals: the user, plus "team:<name>" when the user is in a team (shared budget)
+    def _counts(self, t, principal, day, month, stale_before):
+        used_d = int(t.x("SELECT used FROM token_usage WHERE username=? AND day=?", (principal, day)).scalar())
         used_m = int(t.x("SELECT SUM(used) FROM token_usage WHERE username=? AND day LIKE ?",
-                         (username, month + "%")).scalar())
-        reserved = int(t.x("SELECT SUM(tokens) FROM reservations WHERE username=? AND created>?",
-                           (username, stale_before)).scalar())
-        return used_d, used_m, reserved
+                         (principal, month + "%")).scalar())
+        if principal.startswith(TEAM_PREFIX):
+            reserved = t.x("SELECT SUM(tokens) FROM reservations WHERE team=? AND created>?",
+                           (principal[len(TEAM_PREFIX):], stale_before)).scalar()
+        else:
+            reserved = t.x("SELECT SUM(tokens) FROM reservations WHERE username=? AND created>?",
+                           (principal, stale_before)).scalar()
+        return used_d, used_m, int(reserved)
 
-    def usage_counts(self, username, day, month, stale_secs):
+    def usage_counts(self, principal, day, month, stale_secs):
         with self.tx() as t:
-            return self._counts(t, username, day, month, time.time() - stale_secs)
+            return self._counts(t, principal, day, month, time.time() - stale_secs)
 
-    def reserve(self, username, day, month, tokens, daily_limit, monthly_limit, stale_secs) -> dict:
-        """Atomic check-and-hold. Limits of 0/None mean unlimited."""
+    def reserve(self, username, day, month, tokens, daily_limit, monthly_limit, stale_secs,
+                team=None, team_daily=0, team_monthly=0) -> dict:
+        """Atomic check-and-hold against the user's and (optionally) the team's limits. 0/None = unlimited."""
         with self.tx() as t:
-            if self.kind == "postgres":
+            if self.kind == "postgres":  # fixed lock order (team, then user) avoids deadlocks
+                if team:
+                    t.x("SELECT pg_advisory_xact_lock(hashtext(?))", (TEAM_PREFIX + team,))
                 t.x("SELECT pg_advisory_xact_lock(hashtext(?))", (username,))
             now = time.time()
             t.x("DELETE FROM reservations WHERE created<?", (now - stale_secs,))
-            used_d, used_m, reserved = self._counts(t, username, day, month, now - stale_secs)
-            if daily_limit and used_d + reserved + tokens > daily_limit:
-                return {"ok": False, "scope": "daily", "used": used_d + reserved, "limit": daily_limit}
-            if monthly_limit and used_m + reserved + tokens > monthly_limit:
-                return {"ok": False, "scope": "monthly", "used": used_m + reserved, "limit": monthly_limit}
+            checks = [("", username, daily_limit, monthly_limit)]
+            if team:
+                checks.append(("team_", TEAM_PREFIX + team, team_daily, team_monthly))
+            for prefix, principal, dl, ml in checks:
+                used_d, used_m, reserved = self._counts(t, principal, day, month, now - stale_secs)
+                if dl and used_d + reserved + tokens > dl:
+                    return {"ok": False, "scope": prefix + "daily", "used": used_d + reserved, "limit": dl}
+                if ml and used_m + reserved + tokens > ml:
+                    return {"ok": False, "scope": prefix + "monthly", "used": used_m + reserved, "limit": ml}
             rid = uuid.uuid4().hex
-            t.x("INSERT INTO reservations VALUES(?,?,?,?,?)", (rid, username, day, tokens, now))
+            t.x("INSERT INTO reservations(id, username, day, tokens, created, team) VALUES(?,?,?,?,?,?)",
+                (rid, username, day, tokens, now, team))
             return {"ok": True, "id": rid}
 
-    def add_usage(self, username, day, prompt, completion, total, cost, rid=None):
-        """Record real usage (and drop the reservation, if any) in one transaction."""
+    def add_usage(self, username, day, prompt, completion, total, cost, rid=None, team=None):
+        """Record real usage for the user (and team), dropping the reservation, in one transaction."""
         with self.tx() as t:
             if rid:
                 t.x("DELETE FROM reservations WHERE id=?", (rid,))
-            t.x("""INSERT INTO token_usage(username, day, used, prompt_tokens, completion_tokens, requests, cost_usd)
-                   VALUES(?,?,?,?,?,1,?)
-                   ON CONFLICT(username, day) DO UPDATE SET used=token_usage.used+excluded.used,
-                     prompt_tokens=token_usage.prompt_tokens+excluded.prompt_tokens,
-                     completion_tokens=token_usage.completion_tokens+excluded.completion_tokens,
-                     requests=token_usage.requests+1, cost_usd=token_usage.cost_usd+excluded.cost_usd""",
-                (username, day, int(total), int(prompt), int(completion), float(cost)))
+            for principal in [username] + ([TEAM_PREFIX + team] if team else []):
+                t.x("""INSERT INTO token_usage(username, day, used, prompt_tokens, completion_tokens, requests, cost_usd)
+                       VALUES(?,?,?,?,?,1,?)
+                       ON CONFLICT(username, day) DO UPDATE SET used=token_usage.used+excluded.used,
+                         prompt_tokens=token_usage.prompt_tokens+excluded.prompt_tokens,
+                         completion_tokens=token_usage.completion_tokens+excluded.completion_tokens,
+                         requests=token_usage.requests+1, cost_usd=token_usage.cost_usd+excluded.cost_usd""",
+                    (principal, day, int(total), int(prompt), int(completion), float(cost)))
 
     def release(self, rid):
         with self.tx() as t:
             t.x("DELETE FROM reservations WHERE id=?", (rid,))
 
-    def reset_usage(self, username, day):
+    def reset_usage(self, principal, day):
         with self.tx() as t:
-            t.x("DELETE FROM token_usage WHERE username=? AND day=?", (username, day))
-            t.x("DELETE FROM reservations WHERE username=?", (username,))
+            t.x("DELETE FROM token_usage WHERE username=? AND day=?", (principal, day))
+            if principal.startswith(TEAM_PREFIX):
+                t.x("DELETE FROM reservations WHERE team=?", (principal[len(TEAM_PREFIX):],))
+            else:
+                t.x("DELETE FROM reservations WHERE username=?", (principal,))
 
     def month_cost(self, username, month) -> float:
         with self.tx() as t:
@@ -288,6 +354,39 @@ class SQLStore:
             rows = t.x("""SELECT model, status, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens), SUM(cost_usd)
                           FROM request_logs GROUP BY model, status""").all()
         return [(m, s, int(n), int(p or 0), int(c or 0), float(x or 0)) for m, s, n, p, c, x in rows]
+
+    # ------------------------------------------------------------------ response cache
+    def cache_get(self, key, min_created):
+        with self.tx() as t:
+            r = t.x("SELECT response, prompt_tokens, completion_tokens FROM response_cache WHERE key=? AND created>=?",
+                    (key, min_created)).one()
+            if r:
+                t.x("UPDATE response_cache SET hits=hits+1 WHERE key=?", (key,))
+        return r
+
+    def cache_put(self, key, model, response, prompt, completion, embedding=None):
+        with self.tx() as t:
+            t.x("DELETE FROM response_cache WHERE key=?", (key,))
+        with self.tx() as t:  # separate tx: DuckDB can't delete+insert one key in a single transaction
+            t.x("INSERT INTO response_cache VALUES(?,?,?,?,?,?,?,0)",
+                (key, model, response, int(prompt), int(completion), embedding, time.time()))
+
+    def cache_candidates(self, model, min_created, limit=500):
+        with self.tx() as t:
+            return t.x("""SELECT key, embedding FROM response_cache WHERE model=? AND created>=? AND embedding IS NOT NULL
+                          ORDER BY created DESC LIMIT ?""", (model, min_created, limit)).all()
+
+    def cache_stats(self):
+        with self.tx() as t:
+            r = t.x("SELECT COUNT(*), SUM(hits) FROM response_cache").one()
+        return int(r[0] or 0), int(r[1] or 0)
+
+    def cache_clear(self, older_than=None):
+        with self.tx() as t:
+            if older_than:
+                t.x("DELETE FROM response_cache WHERE created<?", (older_than,))
+            else:
+                t.x("DELETE FROM response_cache")
 
     # ------------------------------------------------------------------ conversations
     def create_conversation(self, username, title):

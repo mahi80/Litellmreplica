@@ -8,6 +8,7 @@ general_settings:
   allow_signup: true
   admin_users: [mahi]                       # the first user to sign up is always admin
   # metrics_token: os.environ/METRICS_TOKEN # protect /metrics
+  # public_url: https://chat.acme.com       # used to build SSO callback URLs behind a proxy
 
 quota:
   timezone: Asia/Kolkata                    # defines when "today" and "this month" roll over
@@ -39,6 +40,24 @@ model_list:
     model: claude-haiku-5-5
     api_key: os.environ/ANTHROPIC_API_KEY
 
+  - model_name: gemini
+    provider: gemini                        # native Gemini API
+    model: gemini-2.5-flash
+    api_key: os.environ/GEMINI_API_KEY
+
+  - model_name: bedrock
+    provider: bedrock                       # native Bedrock Converse API (pip install boto3)
+    model: us.anthropic.claude-haiku-5-5-v1:0   # modelId or inference profile
+    aws_region: us-east-1                   # credentials: default AWS chain, or aws_access_key_id/aws_secret_access_key
+    # guardrail_id: abc123                  # optional Bedrock Guardrail
+    # guardrail_version: "1"
+
+  - model_name: reasoning
+    provider: openai
+    model: o4-mini
+    api_key: os.environ/OPENAI_API_KEY
+    max_tokens_param: max_completion_tokens # o-series / reasoning models
+
   - model_name: local
     provider: openai                        # any OpenAI-compatible server
     model: llama3.1
@@ -63,3 +82,31 @@ history:
   max_messages: 20                          # chat history sent with each message
   token_budget: 6000                        # ...and its token budget (history costs quota)
   # system_prompt: "You are a helpful assistant."
+
+cache:
+  enabled: false
+  ttl: 3600                                 # seconds
+  only_deterministic: false                 # true = only cache requests with temperature 0
+  charge: false                             # false = cache hits don't use quota
+  # semantic:                               # reuse answers to similar single-turn questions
+  #   threshold: 0.95
+  #   embedding_model: {provider: openai, model: text-embedding-3-small, api_key: os.environ/OPENAI_API_KEY}
+
+# Teams (shared budgets) are created in the Admin page. SSO users can be auto-assigned with default_team.
+sso:
+  # google:
+  #   label: Google
+  #   issuer: https://accounts.google.com
+  #   client_id: os.environ/GOOGLE_CLIENT_ID
+  #   client_secret: os.environ/GOOGLE_CLIENT_SECRET
+  #   allowed_domains: [acme.com]
+  #   default_team: acme
+  # microsoft:
+  #   label: Microsoft
+  #   issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
+  #   client_id: os.environ/ENTRA_CLIENT_ID
+  #   client_secret: os.environ/ENTRA_CLIENT_SECRET
+  # github:
+  #   type: github
+  #   client_id: os.environ/GITHUB_CLIENT_ID
+  #   client_secret: os.environ/GITHUB_CLIENT_SECRET

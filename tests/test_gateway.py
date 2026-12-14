@@ -9,7 +9,7 @@ from quotagw.guardrails import mask_pii
 async def test_fallback_usage_cost_and_logs(tmp_path):
     _, gw = make_gateway(f"sqlite:///{tmp_path}/g.db")
     r = await gw.chat("u", [{"role": "user", "content": "hi"}])
-    assert r.text == "Hello world" and r.deployment == "openai/gpt-4o-mini"  # skipped the 503 host
+    assert r.text == "Hello world" and r.deployment == "openai/gpt-4o-mini" and r.finish_reason == "stop"  # skipped the 503 host
     assert (r.prompt_tokens, r.completion_tokens, r.total_tokens) == (20, 30, 50) and r.usage_exact
     assert r.cost_usd == pytest.approx((20 * 0.15 + 30 * 0.60) / 1e6)
     assert gw.router.deployments[0].cooldown_until > 0  # failing deployment is cooling down
@@ -53,7 +53,3 @@ def test_trim_history():
     assert out[0]["role"] == "system" and out[-1] == msgs[-1]   # newest turn always kept
     assert 2 <= len(out) <= 21 and count_messages(out) <= 500   # within budget, whatever the tokenizer
 
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"

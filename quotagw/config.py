@@ -39,6 +39,9 @@ class Settings:
     allow_signup: bool = True
     admin_users: list = field(default_factory=list)
     metrics_token: str | None = None
+    cache: dict = field(default_factory=dict)
+    sso: dict = field(default_factory=dict)
+    public_url: str | None = None
 
 
 def load_settings(path: str | None = None) -> Settings:
@@ -67,6 +70,9 @@ def load_settings(path: str | None = None) -> Settings:
         allow_signup=str(os.getenv("ALLOW_SIGNUP", gs.get("allow_signup", True))).lower() not in ("0", "false", "no"),
         admin_users=[u for u in (os.getenv("ADMIN_USERS") or ",".join(gs.get("admin_users", []))).split(",") if u],
         metrics_token=os.getenv("METRICS_TOKEN") or gs.get("metrics_token"),
+        cache=raw.get("cache") or {},
+        sso=raw.get("sso") or {},
+        public_url=os.getenv("PUBLIC_URL") or gs.get("public_url"),
     )
     # ---- env-only fallbacks (v0.1 compatible) ----
     if not s.plans:

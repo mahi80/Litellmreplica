@@ -33,16 +33,23 @@ class Guardrails:
         self.mask = bool(cfg.get("mask_pii", False))
         self.blocked = [t.lower() for t in cfg.get("blocked_terms", [])]
 
+    def _text(self, t: str) -> str:
+        low = t.lower()
+        for term in self.blocked:
+            if term in low:
+                raise GuardrailViolation("Message contains a blocked term")
+        return mask_pii(t) if self.mask else t
+
     def apply(self, messages: list[dict]) -> list[dict]:
+        """Checks user and tool-result text (plain strings and text parts of multimodal content)."""
         out = []
         for m in messages:
             c = m.get("content")
-            if m.get("role") == "user" and isinstance(c, str):
-                low = c.lower()
-                for term in self.blocked:
-                    if term in low:
-                        raise GuardrailViolation("Message contains a blocked term")
-                if self.mask:
-                    c = mask_pii(c)
+            if m.get("role") in ("user", "tool"):
+                if isinstance(c, str):
+                    c = self._text(c)
+                elif isinstance(c, list):
+                    c = [{**p, "text": self._text(p.get("text", ""))} if isinstance(p, dict) and p.get("type") == "text"
+                         else p for p in c]
             out.append({**m, "content": c})
         return out
