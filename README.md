@@ -7,6 +7,25 @@ A lightweight, LiteLLM-style LLM gateway built around one job that LiteLLM doesn
 It's a chat UI and an OpenAI-compatible API in one small FastAPI app. Pick the storage with one URL: **SQLite, DuckDB or Postgres**, plus optional **Redis**.
 
 ![tests](https://github.com/mahi80/Litellmreplica/actions/workflows/ci.yml/badge.svg)
+![python](https://img.shields.io/badge/python-3.11%2B-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
+
+## What it is
+
+**quotagw** sits between your users and your LLM providers. Every request, whether from the built-in chat UI or any OpenAI SDK client, goes through one gateway that:
+
+| | |
+|---|---|
+| **Knows who is asking** | Password login, SSO (Google, Microsoft, Okta, Keycloak, GitHub) or per-user API keys |
+| **Meters it** | Exact tokens and dollar cost per user and per team, from the provider's own usage |
+| **Enforces budgets** | Daily and monthly token and $ limits per plan, user and team; blocked users see when access returns |
+| **Resets itself** | A new day or month means a fresh budget, with nothing to schedule |
+| **Routes it** | One model alias across OpenAI, Azure, Anthropic, Gemini, Bedrock or any OpenAI-compatible server, with fallbacks, retries and cooldowns |
+| **Saves money** | Exact and semantic response caching |
+| **Keeps it safe** | PII masking (PAN, Aadhaar, phone, email, cards), blocked terms, admin controls |
+| **Shows what happened** | Admin dashboard, Prometheus metrics, Langfuse / OpenTelemetry / webhooks |
+
+**Who it's for:** teams building an internal or customer-facing AI assistant that need fair usage per person or team, cost control, and an audit trail, without running the full LiteLLM stack. It starts as one Python process with a SQLite file and scales to Postgres + Redis behind a load balancer.
 
 ---
 
