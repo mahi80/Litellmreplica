@@ -248,7 +248,8 @@ def backend(request, tmp_path):
         import psycopg
         url = os.environ["TEST_POSTGRES_URL"]
         with psycopg.connect(url, autocommit=True) as c:  # clean slate per test
-            c.execute("DROP TABLE IF EXISTS users, api_keys, token_usage, reservations, request_logs, conversations, messages")
+            c.execute("DROP TABLE IF EXISTS users, api_keys, token_usage, reservations, request_logs, conversations, "
+                      "messages, teams, response_cache, cache_vectors")
     if kind == "redis" or os.getenv("TEST_REDIS_URL") and kind == "sqlite+redis":
         import redis as _r
         redis = _r.Redis.from_url(os.environ["TEST_REDIS_URL"])
